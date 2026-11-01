@@ -18,6 +18,7 @@ import {
   RekognitionClient
 } from "npm:@aws-sdk/client-rekognition@3";
 import { createClient } from "npm:@supabase/supabase-js@2";
+import { consumeRateLimit, rateLimitMessage } from "../_shared/rateLimit.ts";
 
 type DuplicateCheckResult = {
   success: boolean;
@@ -122,6 +123,22 @@ Deno.serve(async (request) => {
   // check against their own just-uploaded face photo.
   if (!faceImagePath.startsWith(`${userData.user.id}/`)) {
     return response(errorResult("You may only check your own face photo."), 403);
+  }
+
+  // The tightest limits of the four: a single invocation fans out to one
+  // CompareFaces call per open registration (up to MAX_CANDIDATES = 50), so
+  // this is the most expensive function per call by a wide margin. It also
+  // runs once per registration submit, not per retake, so 8/hour per session
+  // is already generous.
+  const limit = await consumeRateLimit(clients.admin, "check-duplicate-face", userData.user.id, {
+    subject: 8,
+    global: 250
+  });
+  if (!limit.allowed) {
+    return new Response(JSON.stringify(errorResult(rateLimitMessage(limit))), {
+      status: 429,
+      headers: { ...headers, "Retry-After": String(limit.retryAfterSeconds) }
+    });
   }
 
   const threshold = configuredThreshold();

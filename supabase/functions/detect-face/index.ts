@@ -16,6 +16,7 @@ import {
   RekognitionClient
 } from "npm:@aws-sdk/client-rekognition@3";
 import { createClient } from "npm:@supabase/supabase-js@2";
+import { consumeRateLimit, rateLimitMessage } from "../_shared/rateLimit.ts";
 
 type DetectResult = {
   success: boolean;
@@ -101,6 +102,21 @@ Deno.serve(async (request) => {
   // visitor from probing another's photo via this function.
   if (!faceImagePath.startsWith(`${userData.user.id}/`)) {
     return response(errorResult("You may only scan your own face photo."), 403);
+  }
+
+  // Same reasoning as extract-id-text's limit: the subject ceiling only
+  // guards against false positives (a selfie that keeps failing detection is
+  // a legitimate reason to retry a lot), while the global ceiling is the part
+  // that actually caps AWS spend.
+  const limit = await consumeRateLimit(clients.admin, "detect-face", userData.user.id, {
+    subject: 20,
+    global: 500
+  });
+  if (!limit.allowed) {
+    return new Response(JSON.stringify(errorResult(rateLimitMessage(limit))), {
+      status: 429,
+      headers: { ...headers, "Retry-After": String(limit.retryAfterSeconds) }
+    });
   }
 
   const { data: sourceFile, error: sourceError } = await clients.admin.storage

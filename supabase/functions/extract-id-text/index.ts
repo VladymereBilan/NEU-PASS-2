@@ -14,6 +14,7 @@ import {
   TextractClient
 } from "npm:@aws-sdk/client-textract@3";
 import { createClient } from "npm:@supabase/supabase-js@2";
+import { consumeRateLimit, rateLimitMessage } from "../_shared/rateLimit.ts";
 
 type ExtractResult = {
   success: boolean;
@@ -99,6 +100,27 @@ Deno.serve(async (request) => {
   // visitor from probing another's ID via this function.
   if (!idImagePath.startsWith(`${userData.user.id}/`)) {
     return response(errorResult("You may only extract text from your own ID photo."), 403);
+  }
+
+  // Checked after the cheap validations above (so a rejected request doesn't
+  // burn quota) but before the Storage download and the Textract call, which
+  // are the parts that actually cost money.
+  //
+  // The subject limit is deliberately loose: it does little against real abuse
+  // (anonymous sign-ins are free, so an attacker just opens a new session per
+  // request — the global breaker is what actually caps spend), so it's tuned
+  // only to avoid false positives. details/page.tsx re-runs OCR on every mount
+  // of the Details step, so a visitor bouncing back to retake their ID several
+  // times legitimately spends several calls.
+  const limit = await consumeRateLimit(clients.admin, "extract-id-text", userData.user.id, {
+    subject: 20,
+    global: 400
+  });
+  if (!limit.allowed) {
+    return new Response(JSON.stringify(errorResult(rateLimitMessage(limit))), {
+      status: 429,
+      headers: { ...headers, "Retry-After": String(limit.retryAfterSeconds) }
+    });
   }
 
   const { data: sourceFile, error: sourceError } = await clients.admin.storage

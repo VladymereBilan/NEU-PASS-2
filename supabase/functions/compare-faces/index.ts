@@ -6,6 +6,7 @@ import {
   RekognitionClient
 } from "npm:@aws-sdk/client-rekognition@3";
 import { createClient } from "npm:@supabase/supabase-js@2";
+import { consumeRateLimit, rateLimitMessage } from "../_shared/rateLimit.ts";
 
 type ComparisonResult = {
   success: boolean;
@@ -126,6 +127,25 @@ Deno.serve(async (request) => {
     profile.account_status !== "Active"
   ) {
     return response(errorResult("An active guard account is required.", threshold), 403);
+  }
+
+  // Much looser than the visitor-facing functions: reaching this point needs
+  // an active guard credential, so the abuse surface is small, and a busy
+  // shift legitimately runs one checkout comparison per departing visitor
+  // (plus retries on a bad capture). This ceiling exists to catch a runaway
+  // retry loop in the guard app, not a hostile caller.
+  const limit = await consumeRateLimit(clients.admin, "compare-faces", userData.user.id, {
+    subject: 300,
+    global: 1200
+  });
+  if (!limit.allowed) {
+    return new Response(
+      JSON.stringify(errorResult(rateLimitMessage(limit), threshold)),
+      {
+        status: 429,
+        headers: { ...headers, "Retry-After": String(limit.retryAfterSeconds) }
+      }
+    );
   }
 
   let body: { visitorId?: unknown; targetImageBase64?: unknown };
