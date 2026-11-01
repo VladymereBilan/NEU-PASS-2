@@ -43,17 +43,46 @@ class LargeSecureStore {
     return aesjs.utils.utf8.fromBytes(decryptedBytes);
   }
 
+  // This adapter must never reject. supabase-js awaits `storage.getItem()`
+  // inside `_useSession` *outside* the try/catch that `_emitInitialSession`
+  // and `getSession()` rely on, so a throw here means INITIAL_SESSION is
+  // never emitted and `getSession()` rejects — AuthContext's `sessionResolved`
+  // then stays false and the guard app sits on its loading spinner forever,
+  // recoverable only by clearing app data. Returning null instead just reads
+  // as "no saved session", which correctly lands the guard on the login
+  // screen. `aes-js` throws on malformed hex (a corrupted keystore entry or
+  // a non-hex AsyncStorage value), which is exactly how that happens.
   async getItem(key: string): Promise<string | null> {
-    const encrypted = await AsyncStorage.getItem(key);
-    if (!encrypted) return null;
-    return this.decrypt(key, encrypted);
+    try {
+      const encrypted = await AsyncStorage.getItem(key);
+      if (!encrypted) return null;
+      return await this.decrypt(key, encrypted);
+    } catch {
+      return null;
+    }
   }
 
+  // Best-effort on both halves independently: if clearing the ciphertext
+  // threw, the AES key must still be deleted (and vice versa), or sign-out
+  // leaves half a session behind. Also never rejects, so a guard can always
+  // sign out of a shared gate phone.
   async removeItem(key: string): Promise<void> {
-    await AsyncStorage.removeItem(key);
-    await SecureStore.deleteItemAsync(key);
+    try {
+      await AsyncStorage.removeItem(key);
+    } catch {
+      // ignored — the AES key below is what makes the ciphertext unreadable
+    }
+    try {
+      await SecureStore.deleteItemAsync(key);
+    } catch {
+      // ignored
+    }
   }
 
+  // Deliberately *not* guarded, unlike getItem/removeItem above: a write that
+  // silently swallowed its failure would report a successful login and then
+  // drop the guard back to the login screen on the next app start with no
+  // explanation. Surfacing it at sign-in time is the diagnosable behavior.
   async setItem(key: string, value: string): Promise<void> {
     const encrypted = await this.encrypt(key, value);
     await AsyncStorage.setItem(key, encrypted);

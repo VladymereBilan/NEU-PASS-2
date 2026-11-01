@@ -22,10 +22,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [lookupAttempt, setLookupAttempt] = useState(0);
 
   useEffect(() => {
-    supabase.auth.getSession().then(({ data }) => {
-      setSession(data.session);
-      setSessionResolved(true);
-    });
+    supabase.auth
+      .getSession()
+      .then(({ data }) => {
+        setSession(data.session);
+        setSessionResolved(true);
+      })
+      // Backstop against a permanent loading spinner: `loading` is gated on
+      // sessionResolved, so anything that makes getSession() reject would
+      // otherwise strand the app on (guard)/_layout's spinner. Treat a
+      // rejection as "no session" and let the login screen handle it. The
+      // storage adapter in supabaseClient.ts is hardened not to throw, so
+      // this should be unreachable — it's here because the failure mode is
+      // unrecoverable on a gate phone without clearing app data.
+      .catch(() => {
+        setSessionResolved(true);
+      });
 
     const { data: listener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
       setSession(nextSession);
