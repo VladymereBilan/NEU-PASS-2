@@ -22,8 +22,20 @@ export function adminUsernameToEmail(username: string) {
 // or its password lost, this one still logs in. Seeded by
 // scripts/seed-accounts.mjs; credentials are handed to the adviser/Commander
 // Reggie, not published here.
-const SUPERUSER_USERNAME = "superadmin";
+//
+// RETIRED AS AN AUTHORIZATION CONCEPT (December 2026, superadmin role split).
+//
+// This used to be how the break-glass account was recognised, because
+// account_type had no value for it: every check that needed to treat it
+// specially matched on its username. The role is real now --
+// profiles.account_type = 'superadmin' -- so authorization reads the role, and
+// matching a username is no longer an access-control decision anywhere in this
+// app. isSuperuserUsername() is gone; nothing imports it.
+//
+// The name itself survives only as seed identity, in scripts/seed-accounts.mjs,
+// which needs to know which usernames to create and promote. If you find
+// yourself reaching for a username comparison to decide what someone may do,
+// use the role instead -- that is the whole point of the split.
+const SUPERUSER_USERNAMES = ["superadmin", "superadmin2"] as const;
 
-export function isSuperuserUsername(username: string | null | undefined) {
-  return (username ?? "").trim().toLowerCase() === SUPERUSER_USERNAME;
-}
+export type SuperuserUsername = (typeof SUPERUSER_USERNAMES)[number];

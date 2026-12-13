@@ -25,10 +25,15 @@ const navItems = [
 
 export function AdminShell({
   children,
-  adminUsername
+  adminUsername,
+  accountType
 }: {
   children: React.ReactNode;
   adminUsername: string;
+  // Drives the header badge and, on the Users page, which account-management
+  // cards render at all. Passed down from the protected layout, which has
+  // already verified it against profiles.
+  accountType: "admin" | "superadmin";
 }) {
   const pathname = usePathname();
   const router = useRouter();
@@ -262,7 +267,7 @@ export function AdminShell({
                 <div className="leading-tight">
                   <div className="text-sm font-semibold text-white">{adminUsername}</div>
                   <div className="text-[10px] uppercase tracking-wide text-gray-400">
-                    Administrator
+                    {accountType === "superadmin" ? "SUPERADMIN" : "Administrator"}
                   </div>
                 </div>
               </div>

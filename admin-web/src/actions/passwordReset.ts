@@ -78,10 +78,12 @@ export async function requestAdminPasswordReset(username: string) {
 
 async function performReset(trimmed: string) {
   const admin = createAdminClient();
+  // Both console roles, so promoting the break-glass account to 'superadmin'
+  // does not silently remove it from its own recovery path.
   const { data: profile } = await admin
     .from("profiles")
     .select("recovery_email")
-    .eq("account_type", "admin")
+    .in("account_type", ["admin", "superadmin"])
     .ilike("username", escapeLikePattern(trimmed))
     .maybeSingle();
 

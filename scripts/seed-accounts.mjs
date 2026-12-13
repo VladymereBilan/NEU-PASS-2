@@ -1,8 +1,17 @@
 // One-off bootstrap script: creates the demo guard01/admin01 Supabase Auth
-// accounts and sets their profiles.account_type. Requires SUPABASE_SERVICE_ROLE_KEY
+// accounts plus the two superadmin accounts, and sets their
+// profiles.account_type. Requires SUPABASE_SERVICE_ROLE_KEY
 // (never commit it, never paste it into chat) — run with:
 //
 //   node --env-file=.env.local scripts/seed-accounts.mjs
+//
+// Environment variables read:
+//   EXPO_PUBLIC_SUPABASE_URL     required
+//   SUPABASE_SERVICE_ROLE_KEY    required
+//   SUPERADMIN2_PASSWORD         optional — the co-proponent's superadmin
+//                                password. See the superadmin section at the
+//                                bottom of this file; if unset, superadmin2 is
+//                                skipped and nothing else changes.
 //
 // (add SUPABASE_SERVICE_ROLE_KEY to .env.local yourself first; if your Node
 // version predates --env-file (20.6+), export the var in your shell instead)
@@ -82,33 +91,96 @@ await seedAccount({
   fullName: "Demo Admin Account"
 });
 
-// Break-glass account: same account_type ('admin', same permissions as any
-// other admin) but exempt from the account_status==="Active" login gate (see
-// isSuperuserUsername in admin-web/src/lib/syntheticAuth.ts) — so if the
-// regular admin account is ever Blocked, mis-configured, or its password is
-// lost, this one still gets in. Unlike guard01/admin01, its password is
-// generated fresh (not a fixed demo value) and is only ever printed once,
-// here, on the run that creates it — hand it to whoever should hold
-// emergency access (e.g. the adviser/Commander Reggie) and store it
-// somewhere other than this repo.
+// ---------------------------------------------------------------------------
+// Superadmin accounts
+// ---------------------------------------------------------------------------
+// These hold account_type = 'superadmin', a real role since December 2026 (see
+// docs/ROLES_AND_PERMISSIONS.md), not 'admin' as before. A superadmin is the
+// only role that can create administrator accounts, block or unblock them,
+// reset an administrator's password, or see the admin roster. An ordinary admin
+// runs the gate -- guards, visitors, the red list, reports, audit log -- and can
+// no longer do any of those four things.
+//
+// Both are also exempt from the account_status === "Active" login gate, so
+// break-glass recovery works even if the account was blocked directly in the
+// database.
+//
+// TWO of them, held by different people, on purpose. Once administrator
+// creation sits behind this role, losing the only superadmin credentials means
+// nobody can create an administrator again without direct database access.
+// A second holder is the cheapest insurance against that, and the reason
+// superadmin2 exists.
+//
+// PASSWORDS
+//
+//   superadmin   generated fresh here and printed ONCE, on the run that creates
+//                it. Hand it to whoever holds emergency access and store it
+//                outside this repo.
+//
+//   superadmin2  read from SUPERADMIN2_PASSWORD in the environment -- put it in
+//                the root .env.local, which is gitignored. It comes from the
+//                environment rather than being generated because this account
+//                is handed to a second person (the co-proponent), who needs to
+//                choose or receive it out of band; an env var keeps it out of
+//                this file and out of git. It is NEVER printed by this script,
+//                not even on creation: whoever sets the variable already knows
+//                it.
+//
+// Set it before running:  SUPERADMIN2_PASSWORD=... in .env.local
+//
+// If it is absent, superadmin2 is skipped with a notice rather than created
+// with a weak default -- a privileged account with a guessable password is
+// worse than no second account at all.
 const superuserPassword = randomBytes(9).toString("base64url");
 const superuserResult = await seedAccount({
   email: `superadmin@${ADMIN_EMAIL_DOMAIN}`,
   password: superuserPassword,
-  accountType: "admin",
+  accountType: "superadmin",
   username: "superadmin",
-  fullName: "Superuser (Break-Glass) Account"
+  fullName: "Superadmin (Break-Glass) Account"
 });
 
 if (superuserResult.created) {
-  console.log("\n=== Superuser account created ===");
+  console.log("\n=== Superadmin account created ===");
   console.log("Username: superadmin");
   console.log(`Password: ${superuserPassword}`);
   console.log(
-    "This password will not be shown again — store it securely and hand it to whoever should hold emergency access.\n"
+    "This password will not be shown again - store it securely and hand it to whoever should hold emergency access.\n"
   );
 } else {
-  console.log("superadmin already exists — leaving its password unchanged.");
+  console.log("superadmin already exists - leaving its password unchanged.");
+}
+
+const superuser2Password = (process.env.SUPERADMIN2_PASSWORD ?? "").trim();
+
+if (!superuser2Password) {
+  console.log(
+    "\nSUPERADMIN2_PASSWORD is not set - skipping superadmin2.\n" +
+      "  Add SUPERADMIN2_PASSWORD to .env.local and re-run to create the\n" +
+      "  co-proponent's superadmin account. Nothing else is affected."
+  );
+} else if (superuser2Password.length < 8) {
+  // Mirrors the admin console's own password rule, so a seeded privileged
+  // account can never be weaker than one created through the UI.
+  console.error(
+    "SUPERADMIN2_PASSWORD is shorter than 8 characters - refusing to create a privileged account with it."
+  );
+  process.exit(1);
+} else {
+  const superuser2Result = await seedAccount({
+    email: `superadmin2@${ADMIN_EMAIL_DOMAIN}`,
+    password: superuser2Password,
+    accountType: "superadmin",
+    username: "superadmin2",
+    fullName: "Superadmin (Co-Proponent) Account"
+  });
+
+  // Deliberately echoes nothing about the password in either branch.
+  console.log(
+    superuser2Result.created
+      ? "Created superadmin2 using the password from SUPERADMIN2_PASSWORD."
+      : "superadmin2 already exists - this script leaves an existing password unchanged."
+  );
 }
 
 console.log("Done.");

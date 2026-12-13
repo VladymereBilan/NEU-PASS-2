@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import {
   createAdminAccount,
   createGuardAccount,
+  getConsoleRole,
   getOwnAccount,
   listAdminAccounts,
   listGuardAccounts,
@@ -25,6 +26,7 @@ import { usernamePolicyError } from "@/lib/usernamePolicy";
 export default function UsersPage() {
   const [guards, setGuards] = useState<GuardAccount[]>([]);
   const [admins, setAdmins] = useState<AdminAccount[]>([]);
+  const [isSuperadmin, setIsSuperadmin] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
@@ -32,7 +34,19 @@ export default function UsersPage() {
     try {
       setLoading(true);
       setError("");
-      const [guardData, adminData] = await Promise.all([listGuardAccounts(), listAdminAccounts()]);
+
+      // The role is resolved first, and the admin roster is only requested when
+      // the viewer is a superadmin. listAdminAccounts() throws for an ordinary
+      // admin by design, so calling it unconditionally would show a permission
+      // error to someone who is simply not a superadmin -- and the database
+      // would return no rows for them regardless (see profiles_select).
+      const { isSuperadmin: superadmin } = await getConsoleRole();
+      setIsSuperadmin(superadmin);
+
+      const [guardData, adminData] = await Promise.all([
+        listGuardAccounts(),
+        superadmin ? listAdminAccounts() : Promise.resolve([] as AdminAccount[])
+      ]);
       setGuards(guardData);
       setAdmins(adminData);
     } catch (exception) {
@@ -60,11 +74,17 @@ export default function UsersPage() {
           <GuardAccountsSection guards={guards} loading={loading} onChanged={refresh} />
         </div>
         <div className="space-y-6">
-          <AdminAccountsSection admins={admins} loading={loading} onChanged={refresh} />
-          {/* Fills the empty right column below Admin Accounts, so it lines up
-              with the guard roster on the left. Manages its own data — it has
-              nothing to do with the guard/admin account lists this page's
-              refresh() loads. */}
+          {/* Create Admin Account + Admin Roster are superadmin-only since the
+              role split. For an ordinary admin the right column holds the Red
+              List alone, which still lines up with the guard roster on the
+              left. Hiding them is presentation only: the Server Actions behind
+              both cards require the superadmin role, and profiles_select stops
+              the database returning administrator rows to an admin at all. */}
+          {isSuperadmin ? (
+            <AdminAccountsSection admins={admins} loading={loading} onChanged={refresh} />
+          ) : null}
+          {/* Manages its own data — it has nothing to do with the guard/admin
+              account lists this page's refresh() loads. */}
           <RedListSection />
         </div>
       </div>

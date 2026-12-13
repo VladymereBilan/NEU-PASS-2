@@ -2,7 +2,7 @@
 
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { adminUsernameToEmail, isSuperuserUsername } from "@/lib/syntheticAuth";
+import { adminUsernameToEmail } from "@/lib/syntheticAuth";
 
 // Callable while signed out, like passwordReset.ts's actions — this IS the
 // sign-in check, so it has no requireAdmin() gate of its own.
@@ -122,12 +122,18 @@ export async function adminLogin(username: string, password: string): Promise<Ad
     .eq("id", data.user.id)
     .maybeSingle();
 
-  if (profile?.account_type !== "admin") {
+  // Both console roles sign in here. The role, not the username, is now the
+  // authorization fact (see docs/ROLES_AND_PERMISSIONS.md).
+  if (profile?.account_type !== "admin" && profile?.account_type !== "superadmin") {
     await supabase.auth.signOut();
     return await fail("Invalid admin username or password.");
   }
 
-  if (profile.account_status !== "Active" && !isSuperuserUsername(profile.username)) {
+  // The superadmin role keeps the break-glass exemption from the Active check,
+  // and requireAdmin() and the protected layout now apply exactly the same rule
+  // — previously this screen and the layout exempted it while every Server
+  // Action did not.
+  if (profile.account_status !== "Active" && profile.account_type !== "superadmin") {
     await supabase.auth.signOut();
     // Not a failed-credential case — don't count it toward the lockout.
     return { ok: false, error: "This admin account has been blocked. Contact another administrator." };

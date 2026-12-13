@@ -2,9 +2,15 @@
 
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { requireAdmin, requireAdminActor } from "@/lib/requireAdmin";
+import {
+  requireAdmin,
+  requireAdminActor,
+  requireSuperadmin,
+  requireSuperadminActor,
+  type ConsoleRole
+} from "@/lib/requireAdmin";
 import { requireReason, writeAuditLog } from "@/lib/auditLog";
-import { adminUsernameToEmail, guardUsernameToEmail, isSuperuserUsername } from "@/lib/syntheticAuth";
+import { adminUsernameToEmail, guardUsernameToEmail } from "@/lib/syntheticAuth";
 import { escapeLikePattern } from "@/lib/likeEscape";
 import { passwordPolicyError } from "@/lib/passwordPolicy";
 import { usernamePolicyError } from "@/lib/usernamePolicy";
@@ -42,6 +48,24 @@ async function syncAuthBan(admin: ReturnType<typeof createAdminClient>, id: stri
     ban_duration: status === "Blocked" ? "876000h" : "none"
   });
   if (error) throw new Error(error.message);
+}
+
+// What the viewer is allowed to see, for a client component that has to decide
+// which cards to render before it fetches anything. The Users page needs this
+// because listAdminAccounts() now throws for an ordinary admin, so it cannot
+// simply call it and handle the failure -- that would surface a permission
+// error to someone who is legitimately just not a superadmin.
+//
+// This is a convenience for rendering, not a security boundary: every
+// privileged action re-checks the role server-side on its own, and the database
+// enforces the roster and block/unblock independently. A client that lies about
+// this value to itself gains nothing.
+export async function getConsoleRole(): Promise<{
+  role: ConsoleRole;
+  isSuperadmin: boolean;
+}> {
+  const actor = await requireAdminActor();
+  return { role: actor.role, isSuperadmin: actor.isSuperadmin };
 }
 
 export async function listGuardAccounts(): Promise<GuardAccount[]> {
@@ -227,8 +251,14 @@ export async function setGuardAccountStatus(id: string, status: AccountStatus, r
   });
 }
 
+// Superadmin-only since the role split, and enforced twice over. This query
+// deliberately keeps using the CALLER's session rather than the service_role
+// client, because that is what makes profiles_select apply: an ordinary admin
+// reading this table now gets visitors and guards only, so even a caller who
+// reached this Server Action directly over the network — bypassing the UI that
+// hides the card — receives zero administrator rows from the database itself.
 export async function listAdminAccounts(): Promise<AdminAccount[]> {
-  await requireAdmin();
+  await requireSuperadmin();
 
   const supabase = await createClient();
   const { data, error } = await supabase
@@ -239,11 +269,11 @@ export async function listAdminAccounts(): Promise<AdminAccount[]> {
 
   if (error) throw new Error(error.message);
 
-  // The break-glass superuser account is deliberately never shown in this
-  // console — the whole point is that only whoever holds its credentials
-  // outside the app knows it exists, not every admin who opens Users.
+  // No username filtering any more. Before the split, the break-glass account
+  // was hidden from this list by matching its username; now it holds
+  // account_type = 'superadmin' and the account_type filter above excludes it
+  // by role. The roster lists administrators, which is what it says it does.
   return (data ?? [])
-    .filter((row) => !isSuperuserUsername(row.username))
     .map((row) => ({
       id: row.id,
       fullName: row.full_name,
@@ -253,12 +283,21 @@ export async function listAdminAccounts(): Promise<AdminAccount[]> {
     }));
 }
 
+// Superadmin-only since the role split: an administrator can no longer create
+// a second administrator.
+//
+// Enforcement here is SERVER-LAYER ONLY, and deliberately documented as such.
+// Creating the account needs admin.auth.admin.createUser() -- the Supabase Auth
+// Admin API -- which cannot be called from SQL at any privilege level, so there
+// is no database-side check to pair this with. Compare setAdminAccountStatus(),
+// where the write is a plain profiles UPDATE and therefore can be, and is,
+// authorised inside the database.
 export async function createAdminAccount(input: {
   fullName: string;
   username: string;
   password: string;
 }) {
-  const actor = await requireAdminActor();
+  const actor = await requireSuperadminActor();
 
   const fullName = input.fullName.trim();
   const username = input.username.trim();
@@ -300,59 +339,40 @@ export async function createAdminAccount(input: {
   return created;
 }
 
-// Admins can block one another (e.g. a departing or compromised account) but
-// never their own — otherwise a single admin could lock every admin out at
-// once with no one left able to undo it.
+// Superadmin-only since the role split: an administrator can no longer lock
+// another administrator out. Still never one's own account — otherwise the sole
+// superadmin could lock themselves out with nobody left able to undo it.
+//
+// The status write and its audit row go through the set_admin_account_status
+// RPC, called with the CALLER's session, so the superadmin check is made inside
+// the database from the caller's own JWT rather than only by the TypeScript
+// check above. The RPC independently re-verifies the role, requires a reason,
+// refuses self-targeting, and refuses any target that is not an administrator.
+// requireSuperadminActor() stays as the first gate so the caller gets a clear
+// message instead of a raw Postgres exception.
 export async function setAdminAccountStatus(id: string, status: AccountStatus, reason: string) {
-  const actor = await requireAdminActor();
+  const actor = await requireSuperadminActor();
 
   if (id === actor.userId) {
     throw new Error("You cannot change the status of your own account.");
   }
 
+  // Validated here as well as in the RPC: this produces the message the UI
+  // already shows, and keeps the minimum-length rule in one place for every
+  // reason-carrying action.
   const auditReason = requireReason(
     reason,
     status === "Blocked" ? "block this admin account" : "unblock this admin account"
   );
 
-  const admin = createAdminClient();
-
-  // The break-glass superuser account is exempt from the Active-status login
-  // gate anyway (see isSuperuserUsername), but block this action outright so
-  // it can't even be hidden-blocked by another admin who somehow has its id.
-  const { data: targetProfile } = await admin
-    .from("profiles")
-    .select("username, full_name, account_status")
-    .eq("id", id)
-    .maybeSingle();
-
-  if (isSuperuserUsername(targetProfile?.username)) {
-    throw new Error("This account cannot be managed from here.");
-  }
-
-  const { error } = await admin
-    .from("profiles")
-    .update({ account_status: status })
-    .eq("id", id)
-    .eq("account_type", "admin");
+  const supabase = await createClient();
+  const { error } = await supabase.rpc("set_admin_account_status", {
+    p_target_id: id,
+    p_status: status,
+    p_reason: auditReason
+  });
 
   if (error) throw new Error(error.message);
-
-  await writeAuditLog({
-    action: status === "Blocked" ? "Admin account blocked" : "Admin account unblocked",
-    actorId: actor.userId,
-    actorLabel: actor.actorLabel,
-    targetType: "admin_account",
-    targetId: id,
-    reason: auditReason,
-    details: {
-      targetLabel: targetProfile
-        ? `${targetProfile.username ?? ""} (${targetProfile.full_name ?? ""})`.trim()
-        : undefined,
-      before: { accountStatus: targetProfile?.account_status ?? "unknown" },
-      after: { accountStatus: status }
-    }
-  });
 }
 
 export async function getOwnAccount(): Promise<{
@@ -431,11 +451,22 @@ export async function resetAccountPassword(id: string, newPassword: string) {
     .maybeSingle();
 
   if (targetProfile?.account_type !== "guard" && targetProfile?.account_type !== "admin") {
+    // A superadmin target lands here too, which is intended: the break-glass
+    // credentials live outside the system and are not resettable from the
+    // console by anyone, including another superadmin.
     throw new Error("Can only reset passwords for guard or admin accounts.");
   }
 
-  if (isSuperuserUsername(targetProfile.username)) {
-    throw new Error("This account cannot be managed from here.");
+  // Resetting an ADMIN's password is a takeover of that account, so it moved to
+  // the superadmin with the rest of administrator management. Resetting a
+  // GUARD's password stays with ordinary admins -- that is day-to-day gate
+  // operation. Checked after the target is known, because which role is
+  // required depends on what is being targeted.
+  //
+  // Server-layer only, for the same reason as createAdminAccount(): this needs
+  // the Auth Admin API, which has no SQL equivalent.
+  if (targetProfile.account_type === "admin") {
+    await requireSuperadmin();
   }
 
   const { error } = await admin.auth.admin.updateUserById(id, { password });
