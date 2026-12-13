@@ -18,26 +18,31 @@ plus item 4 as documentation.
 
 ## ⚠ Read this first — deployment order
 
-Four migrations and one Edge Function must be applied **before** the code that
-uses them. I could not apply them myself (see "What I could not do"), so this
-is on you, in this order:
+**ALL APPLIED — 13 December 2026, against the live project
+`bhqxgfjpqavbaeuwqxgw` (production).** Nothing in this section is outstanding
+any more. It is kept as the record of what was applied, in order:
 
-1. `supabase/audit-log-details-migration.sql` — adds `audit_logs.reason` and
-   `audit_logs.details`. **The Audit Logs page selects these columns, so
-   deploying admin-web before this migration breaks that page.**
-2. `supabase/red-list-migration.sql` — creates `visitor_red_list` and adds two
-   nullable columns to `visitor_registrations`. Depends on (1).
-3. `supabase/checkout-override-audit-migration.sql` — creates the
-   `log_checkout_override` RPC. Depends on (1).
-4. `supabase/id-number-format-migration.sql` — creates
-   `public.is_valid_id_number()` and a `NOT VALID` CHECK constraint.
-5. Deploy the new Edge Function:
-   `supabase functions deploy check-red-list-face`
-6. Then deploy admin-web and build the guard APK.
+| # | Migration / step | Verified by |
+|---|---|---|
+| 1 | `supabase/audit-log-details-migration.sql` | `reason` text + `details` jsonb present, both nullable; **0 of 58** existing rows backfilled |
+| 2 | `supabase/red-list-migration.sql` | table created, RLS on, 2 policies, 4 indexes, 2 new `visitor_registrations` columns |
+| 3 | `supabase/checkout-override-audit-migration.sql` | `SECURITY DEFINER`; EXECUTE held by `authenticated` only — not `anon`, not `PUBLIC` |
+| 4 | `supabase/id-number-format-migration.sql` | constraint present with `convalidated = false`; all 7 existing rows happen to pass it anyway |
+| 5 | `supabase functions deploy check-red-list-face` | ACTIVE v1, `verify_jwt` on; live POST returns a clean `401`, GET returns `405` |
 
-All four are plain SQL for the Supabase SQL Editor, written in the same style
-as the existing files in `supabase/`. None drops a column or rewrites existing
-data.
+A clean `401` rather than a boot error is what proves the function's
+`../_shared/rateLimit.ts` import resolved and its AWS secrets are present.
+`consume_ai_rate_limit` accepts an arbitrary function name, so the new function
+needed no registration.
+
+Three further migrations were applied after these, in this order:
+
+| # | Migration | What it is |
+|---|---|---|
+| 6 | `supabase/audit-trigger-enrichment-migration.sql` | finishes item 6 — see below |
+| 7 | `supabase/guard-login-network-gate-migration.sql` | the item 1 follow-up, shipped **off** |
+| 8 | `supabase/reject-visitor-status-guard-migration.sql` | a blocked guard could still reject registrations |
+| 9 | `supabase/superadmin-enum-value-migration.sql` + `supabase/superadmin-role-migration.sql` | item 4's proposed split, now implemented |
 
 ---
 
@@ -86,8 +91,14 @@ of the live site. Fails **closed** on an unknown client IP.
    in one screen.
 3. Change to `IP_ALLOWLIST_SCOPE=all`, restart. `/visit` now shows the
    restricted page too. `/privacy` keeps working in both.
-4. To browse locally *with* the scope on, add loopback:
-   `ALLOWED_IP_RANGES=127.0.0.1/32,::1/128,203.0.113.0/24`.
+4. ~~To browse locally *with* the scope on, add loopback:
+   `ALLOWED_IP_RANGES=127.0.0.1/32,::1/128,203.0.113.0/24`.~~
+   **Wrong — corrected 13 Dec 2026.** This does not work. A direct local request
+   carries neither `x-real-ip` nor `x-forwarded-for`, so `getClientIp()` returns
+   `null` and `evaluateRequestAccess()` fails closed *before* the ranges are
+   consulted — no range list can help. To browse locally with the scope on,
+   send a header instead (`curl -H "x-real-ip: 203.0.113.5" …`), or leave the
+   scope `off` locally, which is what the code comment recommends.
 5. **Defense demo on the live site:** set `IP_ALLOWLIST_SCOPE=admin` and
    `ALLOWED_IP_RANGES=203.0.113.0/24` in Vercel and redeploy.
    `203.0.113.0/24` is a reserved documentation range (RFC 5737) nobody can be
@@ -218,30 +229,84 @@ and when.
 
 ---
 
-## Item 4 — Superadmin functions (documentation only)
+## Item 4 — Superadmin functions (documented, then implemented)
 
-**Answer: there is no superadmin role.** `profiles.account_type` is a Postgres
-enum with exactly three values — `visitor`, `guard`, `admin`. There *is* an
-account whose username is `superadmin`, but its `account_type` is `admin` and
-its permissions are identical to any other administrator's. It is a break-glass
-recovery account: it can sign in while `Blocked`, it is hidden from the Admin
-Roster, and it cannot be blocked or password-reset from the console. Nothing
-more.
+**Originally the answer was "there is no superadmin role."** `account_type` had
+exactly three values, and the `superadmin` *username* sat on an ordinary `admin`
+row with no extra permission — a break-glass login, not a tier. Every
+administrator could create another administrator, block one, and reset its
+password.
 
-`docs/ROLES_AND_PERMISSIONS.md` contains the full role × function table, the
-four layers where authorization is actually enforced, what the `superadmin`
-account really does today, **and the proposed split in section 5 — which is not
-implemented and awaits your approval**, with the exact files and migration it
-would touch and the risks (enum values cannot be removed; lockout risk if the
-superadmin credentials are lost; and the real work being an audit of RLS
-policies that live only in the database, not in this repo).
+**The split proposed in section 5 of `docs/ROLES_AND_PERMISSIONS.md` was
+approved and is now implemented.** An administrator runs the gate (guards,
+visitors, the red list, reports, the audit log); only a superadmin may create an
+administrator, block or unblock one, reset an administrator's password, or see
+the Admin Roster at all. Nothing an administrator can do is withheld from a
+superadmin — the split adds a tier, it does not divide the work.
 
-It also records one inconsistency found while documenting: `requireAdmin()`
-enforces `account_status === 'Active'` with no superuser exemption, unlike the
-login screen and the protected layout. Not reachable through the UI, so a
-latent inconsistency rather than a live bug.
+**Which layer enforces which half**, because it is easy to overclaim:
 
-**Files:** `docs/ROLES_AND_PERMISSIONS.md` (new). **Migrations:** none.
+| Function | Database | Server layer |
+|---|---|---|
+| Admin roster visibility | **Yes** — `profiles_select` narrowed | Yes |
+| Block / unblock an admin | **Yes** — `set_admin_account_status()` RPC | Yes |
+| Create an administrator | **Not possible** | **Yes, and only here** |
+| Reset an administrator's password | **Not possible** | **Yes, and only here** |
+
+The last two need the Supabase Auth Admin API (`createUser` /
+`updateUserById`), which cannot be called from SQL at any privilege level, so
+`requireSuperadmin()` in the Server Action is their sole enforcement point.
+That is a platform property, not an omission, and it is stated plainly rather
+than left to be read as "enforced in the database" across the board.
+
+All five RLS policies that referenced `admin` were enumerated from the live
+database — the core policies are not in this repo — and all five were touched:
+four widened to accept `superadmin`, and `profiles_select` **narrowed**, which
+is what makes the roster a real control instead of a hidden card. No RPC needed
+widening: a function-source sweep found none gating on `admin`.
+
+**The inconsistency this section used to record is resolved.** `requireAdmin()`
+enforced `account_status === 'Active'` with no superuser exemption while the
+login screen and protected layout had one. Now consistent in the **permissive**
+direction — break-glass has to work precisely when the account was blocked
+directly in the database. Ordinary administrators are still stopped by their
+status, which is what keeps the console's Block button meaningful.
+
+**Two superadmin accounts** are now seeded, held by different people: once
+administrator creation sits behind this role, losing the only credential means
+nobody can appoint an administrator without direct database access.
+`superadmin2` reads its password from `SUPERADMIN2_PASSWORD` in the root
+`.env.local`, is never printed by the seed script, and is skipped with a notice
+if the variable is unset rather than created with a weak default.
+
+**Files:** `docs/ROLES_AND_PERMISSIONS.md` (rewritten),
+`admin-web/src/lib/requireAdmin.ts`, `admin-web/src/actions/accounts.ts`,
+`admin-web/src/actions/adminLogin.ts`,
+`admin-web/src/actions/passwordReset.ts`,
+`admin-web/src/lib/syntheticAuth.ts`,
+`admin-web/app/(protected)/layout.tsx`,
+`admin-web/app/(protected)/users/page.tsx`,
+`admin-web/src/components/AdminShell.tsx`, `scripts/seed-accounts.mjs`.
+**Migrations:** `supabase/superadmin-enum-value-migration.sql` then
+`supabase/superadmin-role-migration.sql` (two files — Postgres cannot use an
+enum value in the transaction that adds it).
+
+**How to test.**
+
+1. Sign in as an **ordinary admin** (`admin01`). The Users page right column
+   shows the Red List only — no Create Admin Account, no Admin Roster. The
+   header badge reads "Administrator".
+2. Sign in as **`superadmin`**. Both cards are back, and the badge reads
+   **SUPERADMIN**.
+3. As the ordinary admin, confirm the restriction is not just the UI: the
+   roster returns no administrator rows to them from the database itself, and
+   the block action is refused server-side. (Verified with real sessions — see
+   the Verification section.)
+4. Block and unblock an administrator as the superadmin, each with a reason →
+   Audit Logs shows "Admin account blocked" / "unblocked" with your reason and
+   an Account Status before/after.
+5. Confirm a superadmin cannot block itself, cannot block a guard through that
+   action, and cannot proceed with a blank reason.
 
 ---
 
@@ -481,50 +546,243 @@ the OCR repair rules.
 
 ---
 
-## What I could NOT fully do
+## Verification — 13 December 2026
 
-**1. Guard mobile app IP restriction — investigated, not built.**
-You asked me to check whether `guard_login_attempt` (or a pre-login Edge
-Function) can read the client IP via
-`current_setting('request.headers', true)` and refuse a login from outside the
-allowlist, **and to verify the header is actually present rather than assume
-it.** I could not run that test: the Supabase MCP connection returns
-`Unauthorized`, the Supabase CLI is not installed, and there is no database
-password in `.env.local`. PostgREST does document exposing request headers to
-SQL this way, so it is plausible — but building a login gate on an unverified
-assumption is exactly what you told me not to do. If the header turns out to be
-absent or rewritten by Supabase's own proxy, the check would either do nothing
-or lock out every guard. **Not implemented; documented in
-`docs/INTRANET_SETUP.md` §6.3 as untested.** Give me database access and this
-is a 15-minute test.
+Everything that was blocked on database access is done. The four original
+blockers are resolved; what remains needs a browser or a phone, and is listed
+explicitly at the end.
 
-**2. Audit trigger enrichment (part of item 6).**
-Registration and checkout transitions are still logged by the existing
-`log_visitor_registration_change` trigger *without* `reason` / `details` —
-those entries expand to "No additional details". Enriching them needs
-`CREATE OR REPLACE` on that trigger, and I will not write a replacement for a
-function whose current source I have not read. Same blocker as (1). Everything
-*else* in item 6 is done: the columns exist, the UI is built, and every
-application-written audit row carries a reason. Run
-`select pg_get_functiondef('public.log_visitor_registration_change'::regproc);`
-and I will finish it.
+All test data created during this sweep is named with a **`TEST-REV`** prefix so
+it can be found and removed — see "TEST-REV data to clean up" below.
 
-**3. Migrations not applied, Edge Function not deployed.** Same blocker, plus
-no Supabase CLI. See the deployment-order section at the top.
+### Resolved: the four things the previous revision could not do
 
-**4. ESLint is not configured in `admin-web`.** There is no eslint config and no
-eslint in `node_modules`, so `npm run lint` drops into an interactive
-"How would you like to configure ESLint?" prompt and can never complete
-non-interactively. **I substituted `npx tsc --noEmit` + `npm run build` after
-every item** (Next's build type-checks the whole app). Both pass on every
-commit, and the guard app's `npx tsc --noEmit` passes too. Say the word and I
-will set ESLint up as its own commit.
+**1. Guard mobile app IP restriction — tested, and built.**
+The question was whether `current_setting('request.headers', true)` actually
+exposes the caller's address to SQL, and the instruction was to verify rather
+than assume. Verified over PostgREST (not through the MCP SQL path, which would
+have proved nothing). It does — and the test changed the design:
 
-**5. No end-to-end run against live data.** Because the migrations are
-unapplied, verification was: typecheck, production build, and isolated logic
-tests for the two pieces with real algorithmic risk (52 assertions for IP/CIDR
-matching, 49 for ID formats). The UI flows above have **not** been clicked
-through against a live database — that is the testing list in each item.
+| Header | Result |
+|---|---|
+| `cf-connecting-ip` | **Trustworthy.** A client that sends its own is rejected by Cloudflare with HTTP 403 (`error code: 1000`) before the request reaches Postgres. |
+| `sb-forwarded-for` | **Trustworthy.** A client-supplied value is stripped and replaced with the real address. |
+| `x-forwarded-for` | **Partly attacker-controlled.** A client value is *prepended* and the real address *appended*. |
+
+Sending `X-Forwarded-For: 10.0.0.1` arrived as `10.0.0.1,<real ip>`; a forged
+chain arrived as `1.1.1.1, 2.2.2.2, 3.3.3.3,<real ip>`. **The conventional way
+to read that header is "first element is the client", and doing that here would
+have produced a gate anyone outside NEU could walk through by sending one extra
+header containing a campus address.** `client_ip()` therefore prefers
+`cf-connecting-ip`, then `sb-forwarded-for`, and falls back only to the **last**
+element of `x-forwarded-for`.
+
+Built as `supabase/guard-login-network-gate-migration.sql`, **shipped off**.
+Verified live: off → normal login; on with the caller outside the range →
+`network`; all four spoof variants still refused; and a network refusal does not
+touch the lockout counters, so an off-network guard retrying cannot lock the
+account for an on-campus colleague. `app/guard-login.tsx` handles the new
+`network` status explicitly — without that it would have fallen through to
+"Invalid guard username or password" and told a guard standing on campus with
+correct credentials the wrong thing.
+
+**Scope limit, stated plainly:** this gates the guard *application's* login
+path. It does **not** network-restrict Supabase Auth — someone with valid guard
+credentials calling GoTrue's token endpoint directly, skipping this RPC, still
+obtains a session. `docs/INTRANET_SETUP.md` §6.2 already says the data layer is
+identity-restricted rather than network-restricted, and this does not change
+that. Extending `client_ip()` into `approve_visitor` / `reject_visitor` /
+`complete_checkout` is what would make it a real data-layer boundary; that is
+deliberately not done, because it would also refuse a guard whose shift
+straddles a network change, and it is a decision to take on purpose.
+
+**2. Audit trigger enrichment — done.** The live source was read and backed up
+verbatim to `supabase/backup/log_visitor_registration_change.before.sql`
+*before* anything changed. Reading it showed two gaps beyond the missing
+`reason`/`details`:
+
+- The trigger was **`AFTER UPDATE` only**, so the initial registration was never
+  audited at all. There was a row *missing*, not a row to enrich. It is now
+  bound to `AFTER INSERT OR UPDATE`, and the INSERT branch never touches `old`
+  (PL/pgSQL raises "record old is not assigned yet" otherwise — which is exactly
+  why the old function could never have been bound to INSERT).
+- The actor chain was `username → email → 'system'`, and an anonymous visitor
+  session has neither, so **a visitor's own submission would have been
+  attributed to `'system'`, indistinguishable from pg_cron.** Visitors now read
+  `visitor (self-registered)`.
+
+`actor_label = 'system'` is preserved for pg_cron, checked first, before any
+profile lookup. Verified live across all five branches with TEST-REV rows:
+submission, approval, rejection-with-a-typed-reason, rejection-with-no-reason
+(falls back cleanly), and checkout. A real guard session produced
+`actor_label = test-rev-guard`, confirming actor resolution end to end.
+
+One behaviour deliberately **not** changed: a checkout still writes **two** rows,
+because `complete_checkout` moves `registration_status` and `checkout_status` in
+the same UPDATE. Collapsing them would rewrite an action vocabulary 58 existing
+rows already use; they now carry different details, so they read as two facets
+of one event rather than a duplicate.
+
+**3. Migrations and Edge Function — applied and deployed.** See the deployment
+section at the top.
+
+**4. ESLint — still not configured.** Unchanged, and still the one substitution:
+`npx tsc --noEmit` plus `npm run build` after every change. Both pass on every
+commit here, and the guard app's `npx tsc --noEmit` passes too. `npm run lint`
+still drops into an interactive configuration prompt and cannot complete
+non-interactively.
+
+### What was actually exercised against the live database
+
+| Area | Result |
+|---|---|
+| Item 6 — trigger enrichment, all five branches | **PASS** (live, TEST-REV rows) |
+| Item 6 — no backfill of pre-existing rows | **PASS** — 0 of 58 rows touched |
+| Item 7 — `log_checkout_override` grants and role guard | **PASS** |
+| Item 8 — `is_valid_id_number()` boundaries | **PASS** — 14 assertions from the item 8 list |
+| Item 8 — **TS ↔ SQL mirror agreement** | **PASS** — all **304** (type, value) pairs agree |
+| Item 8 — `validateIdNumber()` + message text + OCR repair | **PASS** — 25 assertions |
+| Item 3 — red list invisible to a visitor | **PASS** — with a row present: `Content-Range: */0`, insert `42501` |
+| Item 3 — ID normalization, all three copies agree | **PASS** |
+| Item 1 — IP allowlist, every branch | **PASS** — 12 cases |
+| Gate hours (7:00 AM–5:59 PM Manila) | **PASS** — 10 cases |
+| Superadmin split — RLS and RPC enforcement | **PASS** — see below |
+| A blocked guard against every state RPC | **PASS** — all four refuse |
+
+**Item 8's most valuable result is the mirror check.** "Decisions to
+double-check" #14 warns that the ID rule now lives in three places and that
+drift would silently break enforcement. All 304 combinations of the 19 ID types
+and 16 probe values were evaluated in TypeScript and in SQL and compared
+position by position: **identical**. `normalizeIdNumber()` in TypeScript also
+agrees with the `id_number_normalized` generated column.
+
+**Item 1 was verified branch by branch** against a dev server, simulating the
+client address the way the platform supplies it:
+
+| Case | Result |
+|---|---|
+| `scope=off` (default) | everything open |
+| `scope=admin`, caller outside range | `/login` 403 block page, `/visit` **open**, `/privacy` open |
+| `scope=admin`, caller inside range (IPv4 and IPv6) | `/login` 200 |
+| `scope=all`, caller outside range | `/visit` 403 as well; `/privacy` still open |
+| `scope=admin`, ranges unparseable | **fails open** — `/login` 200 |
+| no client-IP header at all | **fails closed** — 403 |
+| block page prints the viewer's IP | confirmed |
+
+**Superadmin split, verified with real sessions rather than through the UI:**
+
+| Case | Result |
+|---|---|
+| Regular admin reads `profiles` where `account_type = 'superadmin'` | **0 rows** |
+| Regular admin reads other administrators | **only their own row** (see note) |
+| Regular admin reads guards / audit logs / red list / registrations | still works |
+| Superadmin reads the full admin roster | works |
+| Regular admin calls `set_admin_account_status` | refused |
+| Superadmin blocks and unblocks an admin | works, with correct before/after audit rows |
+| Superadmin targets itself / a guard / sends a blank reason | each refused with its own message |
+
+Note: a regular administrator *does* still see **their own** row in a
+`account_type = 'admin'` query, via the `id = auth.uid()` clause. That is
+unavoidable and required — `requireAdmin()`, `getOwnAccount()` and the protected
+layout all read the caller's own row. They cannot see any *other* administrator,
+nor any superadmin.
+
+### Two documentation corrections found while testing
+
+1. **Item 1's "How to test" step 4 does not work as written.** It says that to
+   browse locally with the scope on you can add loopback to the ranges
+   (`127.0.0.1/32,::1/128`). You cannot: a direct local request carries neither
+   `x-real-ip` nor `x-forwarded-for`, so `getClientIp()` returns `null` and
+   `evaluateRequestAccess()` fails closed **before** the ranges are consulted —
+   no range list can help. Either send an `x-real-ip` header, or leave the scope
+   `off` locally, which is what the code comment itself recommends.
+2. **A first request to a blocked path returns 404 in `next dev`, then 403
+   thereafter.** The 403 is produced by rewriting to `/access-restricted`, and
+   in dev that route is compiled on first use. Dev-only; a production build
+   prebuilds every route. Warm the path once before testing, or test against a
+   build.
+
+### Still needs you — browser or phone
+
+The Chrome extension was not connected in this session, so **no UI was clicked
+through.** Everything above is HTTP-level, SQL-level, or module-level. These
+remain:
+
+| Item | What is left | Why |
+|---|---|---|
+| 2 | The three on-screen notices render | Strings confirmed in source (`/visit` consent panel, `/visit/status` line, guard card "Do not collect the visitor's ID — they keep it") but not seen rendered |
+| 3 | Red List card UI, search, add/remove flow (steps 2–5, 9) | Admin console UI |
+| 3 | Guard-side red banner and the approve confirmation (steps 7–8) | **Guard APK** |
+| 5 | "Personnel" label and the search placeholder | Admin console UI |
+| 6 | The chevron accordion, and block-a-guard-with-a-reason (steps 2–6) | Admin console UI |
+| 7 | The whole checkout list | **Guard APK + a real camera** |
+| 8 | The Details step UI (steps 1–7, 9) | Visitor flow UI |
+| 1 | Step 5, the live Vercel defense demo | Your Vercel project |
+
+**A practical blocker for the visitor-flow tests:** registration is only open
+7:00 AM–5:59 PM Manila, and this sweep ran at 22:16 Manila, so `/visit` shows
+the "come back at 7:00 AM" screen. Item 8's UI test, item 3's block test
+(step 6) and item 2's consent panel **cannot be exercised outside those hours**
+unless `GATE_CLOSE_HOUR` is temporarily raised locally. Test them during the
+day, or raise the constant in a local-only edit.
+
+### Also fixed during this sweep
+
+**A blocked guard could still reject visitor registrations.**
+`reject_visitor(uuid, text)` — the overload the guard app calls — checked the
+caller's role but not `account_status`, while `approve_visitor`,
+`complete_checkout` and `log_checkout_override` all check both. Blocking is the
+only lever admin-web has over a guard account, so blocking a guard stopped them
+approving but not rejecting. Fixed, and two unused functions that reached the
+same write with weaker guards were dropped:
+`reject_visitor(uuid)` and `reject_visitor_with_reason(uuid, text)`, neither
+called from anywhere in either app or the Edge Functions. Verified live: a
+blocked TEST-REV guard is refused by all four RPCs, and after unblocking the
+same session rejects normally.
+
+Audited and left alone: `request_checkout(uuid)` has no role check but
+constrains its UPDATE to `visitor_user_id = auth.uid()`, so a caller can only
+move their own row; `expire_stale_pending_registrations()` has no role check but
+EXECUTE is held only by `postgres` and `service_role`, so pg_cron is its only
+caller.
+
+**Noted, not changed:** `syncAuthBan()` in `admin-web/src/actions/accounts.ts`
+is **dead code** — it is defined, documented as the thing that stops an
+already-signed-in session from refreshing its token, and **never called**.
+Blocking an account therefore only stops *new* logins; an existing session keeps
+working until its refresh token expires. Pre-existing, and unrelated to the
+superadmin split, so it was left alone rather than quietly changing what
+"Blocked" means. Worth a decision of its own.
+
+### TEST-REV data to clean up
+
+All created deliberately, all prefixed so you can find them. None of it is
+needed any more.
+
+```sql
+-- what was created
+select id, full_name, registration_status, created_at
+from public.visitor_registrations where full_name like 'TEST-REV%';
+
+select id, full_name, username, account_type, account_status
+from public.profiles where username like 'test-rev%';
+
+select id, full_name, id_number, reason
+from public.visitor_red_list where full_name like 'TEST-REV%';
+```
+
+- `visitor_registrations`: 4 rows named `TEST-REV …`
+- `visitor_red_list`: 1 entry, `TEST-REV Red List Person`
+- `profiles` / `auth.users`: `test-rev-guard`, `test-rev-admin`,
+  `test-rev-superadmin`
+- `audit_logs`: the rows those actions produced. **Leave these.** Deleting audit
+  rows to tidy up is exactly what the table exists to prevent, and they are
+  harmless.
+
+Deleting the registrations and the red-list entry is safe. The three accounts
+are real `auth.users` rows, so remove them through the Supabase dashboard (Auth
+→ Users) or the Admin API rather than by deleting the profile row, which would
+leave an orphaned login.
 
 ---
 
@@ -674,30 +932,55 @@ through against a live database — that is the testing list in each item.
 
 ## Roles and superadmin functions
 
-> NEU PASS implements role-based access control with three roles held in the
-> `account_type` column of the `profiles` table: **visitor**, **guard**, and
-> **administrator**. Authorization is enforced at four layers rather than in the
-> user interface alone: PostgreSQL Row Level Security policies on every table,
-> keyed to the authenticated user through a `SECURITY DEFINER` helper function;
-> privileged state transitions exposed only as `SECURITY DEFINER` stored
-> procedures that re-verify the caller's role and account status internally;
-> server-side verification in every Next.js Server Action before any
-> service-role credential is used; and per-user Storage policies restricting
-> access to identification and facial photographs. Guards, for example, hold no
-> direct write permission on the visitor registration table at all — they can
-> only effect the specific transitions the stored procedures allow.
+> NEU PASS implements role-based access control with four roles held in the
+> `account_type` column of the `profiles` table: **visitor**, **guard**,
+> **administrator**, and **superadmin**. Authorization is enforced at four
+> layers rather than in the user interface alone: PostgreSQL Row Level Security
+> policies on every table, keyed to the authenticated user through a
+> `SECURITY DEFINER` helper function; privileged state transitions exposed only
+> as `SECURITY DEFINER` stored procedures that re-verify the caller's role and
+> account status internally; server-side verification in every Next.js Server
+> Action before any service-role credential is used; and per-user Storage
+> policies restricting access to identification and facial photographs. Guards,
+> for example, hold no direct write permission on the visitor registration
+> table at all — they can only effect the specific transitions the stored
+> procedures allow.
 >
-> The system does not currently implement a distinct superadmin role. A single
-> designated administrator account functions as a break-glass recovery account:
-> it is excluded from the account-management interface and is permitted to
-> authenticate even when administratively disabled, but it holds no permissions
-> beyond those of any other administrator. Consequently, every administrator
-> can presently create additional administrator accounts, disable other
-> administrator accounts, and reset their credentials. The researchers identify
-> this as a separation-of-duties limitation and document a proposed role split,
-> in which administrators retain operational control of guards, visitors, the
-> red list, and reporting, while a superadmin role assumes exclusive authority
-> over administrator account provisioning, suspension, and credential reset.
+> The system separates operation of the gate from control of the accounts that
+> operate it. An administrator manages guard accounts, visitor records, the red
+> list, reporting, and the audit log. A superadmin additionally holds exclusive
+> authority over administrator accounts: only a superadmin may create an
+> administrator, suspend or restore one, reset an administrator's credentials,
+> or view the administrator roster at all. No function available to an
+> administrator is withheld from a superadmin; the distinction adds a tier of
+> authority over account provisioning rather than partitioning the workload.
+> Two superadmin accounts are provisioned to separate holders, because once
+> administrator provisioning is confined to that role, the loss of a single
+> credential would otherwise leave the institution unable to appoint an
+> administrator without direct database intervention.
+>
+> The researchers note precisely where each half of this separation is
+> enforced, as the distinction is material. Administrator roster visibility and
+> administrator suspension are enforced **in the database**: a Row Level
+> Security policy restricts an administrator to reading visitor, guard, and
+> their own account records, so administrator records are not disclosed to them
+> by the data layer irrespective of the interface; and suspension is performed
+> by a `SECURITY DEFINER` stored procedure that authorises the operation from
+> the caller's own authenticated session, refusing a non-superadmin caller, a
+> blank justification, self-targeting, and any target that is not an
+> administrator. Administrator account creation and credential reset are
+> enforced **in the server layer only**, because both require the platform's
+> authentication administration interface, which is not callable from SQL at any
+> privilege level; for these two operations the server-side role verification
+> performed before any privileged credential is used is the sole enforcement
+> point. This is a constraint of the hosting platform rather than a deficiency
+> of the design, and is stated explicitly so that the enforcement claim is not
+> read more broadly than it holds.
+>
+> Both account-suspension operations and every red-list change require a written
+> justification, which is recorded in the audit log together with the
+> responsible personnel, the affected record, and the account status before and
+> after the change.
 
 ## Audit logging
 
