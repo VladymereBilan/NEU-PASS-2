@@ -214,6 +214,19 @@ export async function requestCheckout(id: string) {
   return mapRow(unwrap(data, error));
 }
 
+// Records why a guard completed a checkout without a successful face
+// comparison. A separate SECURITY DEFINER RPC rather than a parameter on
+// complete_checkout, and the only way the guard app can reach audit_logs at
+// all — that table has no client-facing insert policy on purpose. See
+// supabase/checkout-override-audit-migration.sql.
+export async function logCheckoutOverride(id: string, reason: string) {
+  const { error } = await supabase.rpc("log_checkout_override", {
+    p_id: id,
+    p_reason: reason
+  });
+  if (error) throw new Error(error.message);
+}
+
 export async function completeCheckout(
   id: string,
   verificationStatus: FaceCheckoutVerificationStatus

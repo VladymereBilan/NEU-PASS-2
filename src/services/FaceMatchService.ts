@@ -1,13 +1,17 @@
 import { Directory, File, Paths } from "expo-file-system";
-import type { FaceCheckoutVerificationStatus } from "../types/VisitorRegistration";
 import { supabase } from "../lib/supabaseClient";
 
+// There is no `suggestion` field any more. It used to carry a
+// FaceCheckoutVerificationStatus for the checkout screen to pre-select among
+// its Matched / Not Matched / Manual Review buttons; those buttons are gone,
+// and a checkout now completes either automatically on `autoComplete` or
+// through the guard's reasoned override. Nothing should be inferring a
+// face-match verdict from this result other than `result`/`autoComplete`.
 export type FaceMatchResult = {
   success: boolean;
   provider: "aws_rekognition";
   score: number | null;
   threshold: number | null;
-  suggestion: FaceCheckoutVerificationStatus;
   autoComplete: boolean;
   result: "MATCHED" | "UNMATCHED" | "ERROR";
   reason?: string;
@@ -31,7 +35,6 @@ function errorResult(reason: string): FaceMatchResult {
     provider: "aws_rekognition",
     score: null,
     threshold: null,
-    suggestion: "Manual Review",
     autoComplete: false,
     result: "ERROR",
     reason
@@ -137,7 +140,6 @@ export async function compareFaces(
         provider: "aws_rekognition",
         score: null,
         threshold: data.threshold,
-        suggestion: "Manual Review",
         autoComplete: false,
         result: "ERROR",
         reason: data.reason || "Face comparison failed."
@@ -150,7 +152,6 @@ export async function compareFaces(
       provider: "aws_rekognition",
       score: data.similarity,
       threshold: data.threshold,
-      suggestion: matched ? "Matched" : "Not Matched",
       autoComplete: matched,
       result: matched ? "MATCHED" : "UNMATCHED",
       reason: data.reason

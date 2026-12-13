@@ -5,6 +5,7 @@ import {
   Image,
   KeyboardAvoidingView,
   Platform,
+  Modal,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -19,7 +20,8 @@ import { useFocusEffect } from "expo-router";
 import {
   completeCheckout,
   getActiveVisitors,
-  getVisitorPassByVisitorId
+  getVisitorPassByVisitorId,
+  logCheckoutOverride
 } from "../../src/services/PrototypeRegistrationStore";
 import { getExpirationStatus, isOverdue } from "../../src/services/ExpirationService";
 import { getVisitorImageSignedUrls } from "../../src/lib/imageUpload";
@@ -40,9 +42,20 @@ type ScannerState = "idle" | "camera";
 export default function CheckoutVerificationScreen() {
   const [activeVisitors, setActiveVisitors] = useState<VisitorRegistration[]>([]);
   const [faceUrls, setFaceUrls] = useState<Record<string, string | null>>({});
-  const [selectedStatus, setSelectedStatus] = useState<
-    Record<string, FaceCheckoutVerificationStatus>
+  // Why there is no "selected status" state any more: the Matched /
+  // Not Matched / Manual Review buttons are gone. A checkout is completed
+  // either automatically by a high-confidence Rekognition match, or by the
+  // explicit, reason-carrying override below. A guard no longer records a
+  // face-match verdict by hand.
+  //
+  // attemptState tracks, per visitor, whether face verification has been
+  // tried and how it ended. The override is only offered once an attempt has
+  // actually failed, so the normal path stays "verify the face", not "skip".
+  const [attemptState, setAttemptState] = useState<
+    Record<string, "unmatched" | "error">
   >({});
+  const [overrideFor, setOverrideFor] = useState<string | null>(null);
+  const [overrideReason, setOverrideReason] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [scannerState, setScannerState] = useState<ScannerState>("idle");
@@ -63,7 +76,6 @@ export default function CheckoutVerificationScreen() {
   const [scanHovered, setScanHovered] = useState(false);
   const [captureHovered, setCaptureHovered] = useState(false);
   const [secondaryHovered, setSecondaryHovered] = useState(false);
-  const [completeHovered, setCompleteHovered] = useState(false);
   const { station, setStation } = useStationFilter();
   const liveCameraRef = useRef<any>(null);
   // onBarcodeScanned fires on consecutive camera frames before a state
@@ -149,20 +161,19 @@ export default function CheckoutVerificationScreen() {
     });
   }, [manualQuery, activeVisitors, scannedVisitor, station]);
 
-  const handleSelect = (
-    id: string,
-    status: FaceCheckoutVerificationStatus
-  ) => {
-    setSelectedStatus((prev) => ({ ...prev, [id]: status }));
-  };
-
+  // `status` is always explicit now — "Matched" from an automatic
+  // high-confidence comparison, or "Manual Review" from the documented
+  // override. "Not Matched" is never written any more: a non-match does not
+  // complete a checkout at all, it sends the guard back to retry or to
+  // escalate. The enum value stays in the schema for rows written before this
+  // change.
   const handleComplete = async (
     id: string,
-    statusOverride?: FaceCheckoutVerificationStatus,
-    completionMessage = "Checkout completed."
+    status: FaceCheckoutVerificationStatus,
+    completionMessage = "Checkout completed.",
+    overrideReasonText?: string
   ) => {
     if (completingId) return;
-    const status = statusOverride || selectedStatus[id] || "Manual Review";
     try {
       setCompletingId(id);
       await completeCheckout(id, status);
@@ -191,6 +202,22 @@ ${err.message}` : "";
     // The checkout itself already succeeded server-side at this point — a
     // failure here is just a stale-list refresh, not a failed checkout, so
     // it must not surface as "Unable to complete checkout."
+
+    // Record the typed justification for an override. Best effort and
+    // deliberately after the fact: the checkout has already happened, so
+    // failing here must not tell the guard it did not. The checkout event
+    // itself is logged regardless by the log_visitor_registration_change
+    // trigger; only the reason would be missing.
+    if (overrideReasonText) {
+      try {
+        await logCheckoutOverride(id, overrideReasonText);
+      } catch {
+        setError(
+          "Checkout completed, but the override reason could not be saved to the audit log."
+        );
+      }
+    }
+
     setScannedVisitor(null);
     setScanMessage("");
     Alert.alert(completionMessage);
@@ -215,7 +242,14 @@ ${err.message}` : "";
     }
     const result = permission?.granted ? permission : await requestPermission();
     if (!result?.granted) {
-      Alert.alert("Camera permission was denied. You can still select a status manually.");
+      // Counts as a failed attempt: without a camera the guard can never
+      // reach a match, so the override has to become available or the visitor
+      // could never be checked out at all.
+      setAttemptState((prev) => ({ ...prev, [id]: "error" }));
+      Alert.alert(
+        "Camera unavailable",
+        "Camera permission was denied, so face verification cannot run. You can complete this checkout without face verification, giving a reason."
+      );
       return;
     }
     // Clear any prior comparison result for this visitor — otherwise, if the
@@ -227,6 +261,11 @@ ${err.message}` : "";
       return next;
     });
     setMatchReasons((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    setAttemptState((prev) => {
       const next = { ...prev };
       delete next[id];
       return next;
@@ -244,7 +283,7 @@ ${err.message}` : "";
       });
       setLiveCaptureFor(null);
       if (!photo?.uri) {
-        Alert.alert("No photo was captured. Please tap \"Capture Live Photo for Match\" and try again.");
+        Alert.alert("No photo was captured. Please tap \"Verify Face\" and try again.");
         return;
       }
 
@@ -255,21 +294,69 @@ ${err.message}` : "";
       const result = await compareFaces(id, photo.uri);
       setMatchScores((prev) => ({ ...prev, [id]: result.score }));
       setMatchReasons((prev) => ({ ...prev, [id]: result.reason }));
-      handleSelect(id, result.suggestion);
 
       if (result.autoComplete) {
         const similarityPercent = Math.round(result.score as number);
         await handleComplete(
           id,
-          result.suggestion,
-          `High-confidence match (${similarityPercent}% similarity) — checkout completed automatically.`
+          "Matched",
+          `Face verified (${similarityPercent}% similarity) — checkout completed.`
         );
+        return;
       }
+
+      // Not a match, or a technical failure. Either way the guard is offered
+      // a retry first and the reasoned override second — never a button that
+      // silently records "Not Matched" and completes anyway.
+      setAttemptState((prev) => ({
+        ...prev,
+        [id]: result.result === "ERROR" ? "error" : "unmatched"
+      }));
     } catch {
-      Alert.alert("Unable to compare faces. Please select a status manually.");
+      setAttemptState((prev) => ({ ...prev, [id]: "error" }));
+      Alert.alert(
+        "Face verification failed",
+        "The comparison could not be completed. You can retry, or complete this checkout without face verification and give a reason."
+      );
     } finally {
       setMatchingFor(null);
     }
+  };
+
+  const openOverrideDialog = (id: string) => {
+    if (completingId) return;
+    setOverrideReason("");
+    setOverrideFor(id);
+  };
+
+  const closeOverrideDialog = () => {
+    if (completingId) return;
+    setOverrideFor(null);
+    setOverrideReason("");
+  };
+
+  const handleOverrideComplete = async () => {
+    if (!overrideFor || completingId) return;
+    const reason = overrideReason.trim();
+    if (!reason) {
+      Alert.alert(
+        "Reason required",
+        "Enter why this checkout is being completed without face verification."
+      );
+      return;
+    }
+
+    const id = overrideFor;
+    setOverrideFor(null);
+    setOverrideReason("");
+    // Recorded as "Manual Review", not "Not Matched": nothing here establishes
+    // that the faces failed to match, only that verification did not complete.
+    await handleComplete(
+      id,
+      "Manual Review",
+      "Checkout completed without face verification. The reason has been logged.",
+      reason
+    );
   };
 
   const openScanner = async () => {
@@ -329,19 +416,12 @@ ${err.message}` : "";
       const expirationStatus = getExpirationStatus(visitor.expirationTime);
       setScannedVisitor(visitor);
       void loadFaceUrls([visitor]);
-      setSelectedStatus((prev) => ({
-        ...prev,
-        [visitor.id]: prev[visitor.id] || "Manual Review"
-      }));
 
       if (expirationStatus === "Expired") {
-        setSelectedStatus((prev) => ({ ...prev, [visitor.id]: "Manual Review" }));
-        setScanMessage(
-          "This QR is expired. Manual review is required before checkout."
-        );
+        setScanMessage("This QR is expired. Verify this visitor's face before checkout.");
         Alert.alert(
           "Expired pass",
-          "This visitor's pass has expired. Verify their identity manually before completing checkout."
+          "This visitor's pass has expired. Verify their face before completing checkout."
         );
       } else {
         setScanMessage("QR scanned successfully.");
@@ -372,10 +452,6 @@ ${err.message}` : "";
     }
 
     setScannedVisitor(found);
-    setSelectedStatus((prev) => ({
-      ...prev,
-      [found.id]: prev[found.id] || "Manual Review"
-    }));
     setScanMessage("Manual visitor lookup loaded.");
   };
 
@@ -434,17 +510,38 @@ ${err.message}` : "";
       );
     }
 
+    const attempt = attemptState[id];
+
     return (
       <View style={styles.matchSection}>
-        {matchScores[id] !== undefined ? (
-          <Text style={styles.matchSuggestion}>
-            {matchScores[id] === null
-              ? `Technical comparison error — manual review required.${matchReasons[id] ? ` Reason: ${matchReasons[id]}` : ""}`
-              : `AWS similarity: ${Number(matchScores[id]).toFixed(2)}% — ${
-                  selectedStatus[id] || "Manual Review"
-                }. Please confirm.`}
-          </Text>
+        {attempt ? (
+          <View style={styles.matchFailedBox}>
+            <Text style={styles.matchFailedTitle}>
+              {attempt === "unmatched" ? "Face did not match" : "Face verification unavailable"}
+            </Text>
+            <Text style={styles.matchFailedText}>
+              {attempt === "unmatched"
+                ? `The live photo did not match this visitor's registered photo${
+                    typeof matchScores[id] === "number"
+                      ? ` (${Number(matchScores[id]).toFixed(1)}% similarity)`
+                      : ""
+                  }. Check that you photographed the right person and retry.`
+                : `The comparison could not be completed${
+                    matchReasons[id] ? `: ${matchReasons[id]}` : "."
+                  } This is a technical problem, not a failed match.`}
+            </Text>
+            {attempt === "unmatched" ? (
+              <Text style={styles.matchFailedNote}>
+                If this is not the visitor the pass belongs to, do not complete the checkout —
+                escalate to your supervisor.
+              </Text>
+            ) : null}
+          </View>
         ) : null}
+
+        {/* Retry is always the primary action, and is offered before the
+            override below — the override exists so a visitor is never trapped
+            on campus by a camera or an AWS outage, not as a quicker path. */}
         <Pressable
           style={({ pressed }) => [
             styles.secondaryButton,
@@ -454,8 +551,22 @@ ${err.message}` : "";
           onHoverIn={() => setSecondaryHovered(true)}
           onHoverOut={() => setSecondaryHovered(false)}
         >
-          <Text style={[styles.secondaryText, (secondaryHovered || false) && styles.secondaryTextActive]}>Capture Live Photo for Match</Text>
+          <Text style={[styles.secondaryText, (secondaryHovered || false) && styles.secondaryTextActive]}>
+            {attempt ? "Retry Face Verification" : "Verify Face"}
+          </Text>
         </Pressable>
+
+        {attempt ? (
+          <Pressable
+            style={({ pressed }) => [styles.overrideButton, pressed && styles.overrideButtonActive]}
+            disabled={!!completingId}
+            onPress={() => openOverrideDialog(id)}
+          >
+            <Text style={styles.overrideText}>
+              {completingId === id ? "Completing..." : "Complete Without Face Verification"}
+            </Text>
+          </Pressable>
+        ) : null}
       </View>
     );
   };
@@ -600,38 +711,6 @@ ${err.message}` : "";
                 <Image source={{ uri: faceUrls[scannedVisitor.id]! }} style={styles.thumbnail} />
               ) : null}
               {renderFaceMatchControls(scannedVisitor.id)}
-              <View style={styles.selectorRow}>
-                {(["Matched", "Not Matched", "Manual Review"] as const).map(
-                  (status) => (
-                    <Pressable
-                      key={status}
-                      style={[
-                        styles.selectorButton,
-                        selectedStatus[scannedVisitor.id] === status &&
-                          styles.selectorActive
-                      ]}
-                      onPress={() => handleSelect(scannedVisitor.id, status)}
-                    >
-                      <Text style={styles.selectorText}>{status}</Text>
-                    </Pressable>
-                  )
-                )}
-              </View>
-              <Pressable
-                style={({ pressed }) => [
-                  styles.completeButton,
-                  (pressed || completeHovered) && styles.completeButtonActive,
-                  !!completingId && styles.completeButtonDisabled
-                ]}
-                disabled={!!completingId}
-                onPress={() => handleComplete(scannedVisitor.id)}
-                onHoverIn={() => setCompleteHovered(true)}
-                onHoverOut={() => setCompleteHovered(false)}
-              >
-                <Text style={[styles.completeText, (completeHovered || false) && styles.completeTextActive]}>
-                  {completingId === scannedVisitor.id ? "Completing..." : "Complete Checkout"}
-                </Text>
-              </Pressable>
             </View>
           ) : null}
 
@@ -687,41 +766,6 @@ ${err.message}` : "";
                     ) : null}
 
                     {renderFaceMatchControls(visitor.id)}
-
-                    <Text style={styles.selectorLabel}>Face Verification</Text>
-                    <View style={styles.selectorRow}>
-                      {(["Matched", "Not Matched", "Manual Review"] as const).map(
-                        (status) => (
-                          <Pressable
-                            key={status}
-                            style={[
-                              styles.selectorButton,
-                              selectedStatus[visitor.id] === status &&
-                                styles.selectorActive
-                            ]}
-                            onPress={() => handleSelect(visitor.id, status)}
-                          >
-                            <Text style={styles.selectorText}>{status}</Text>
-                          </Pressable>
-                        )
-                      )}
-                    </View>
-
-                    <Pressable
-                      style={({ pressed }) => [
-                        styles.completeButton,
-                        (pressed || completeHovered) && styles.completeButtonActive,
-                        !!completingId && styles.completeButtonDisabled
-                      ]}
-                      disabled={!!completingId}
-                      onPress={() => handleComplete(visitor.id)}
-                      onHoverIn={() => setCompleteHovered(true)}
-                      onHoverOut={() => setCompleteHovered(false)}
-                    >
-                      <Text style={[styles.completeText, (completeHovered || false) && styles.completeTextActive]}>
-                        {completingId === visitor.id ? "Completing..." : "Complete Checkout"}
-                      </Text>
-                    </Pressable>
                   </View>
                   );
                 })
@@ -732,6 +776,55 @@ ${err.message}` : "";
         </View>
       </ScrollView>
       </KeyboardAvoidingView>
+
+      {/* The only way to complete a checkout other than an automatic face
+          match. It exists so a camera fault or an AWS outage can never trap a
+          visitor on campus as permanently "Active" — not as a faster path, so
+          it is gated behind a failed attempt and a written reason that lands
+          in the audit log. */}
+      <Modal
+        visible={!!overrideFor}
+        transparent
+        animationType="fade"
+        onRequestClose={closeOverrideDialog}
+      >
+        <KeyboardAvoidingView
+          style={styles.modalBackdrop}
+          behavior={Platform.OS === "ios" ? "padding" : undefined}
+        >
+          <View style={styles.modalCard}>
+            <Text style={styles.modalTitle}>Complete without face verification</Text>
+            <Text style={styles.modalBody}>
+              Face verification did not succeed for this visitor. Enter why you are completing
+              their checkout anyway — this is recorded in the audit log against your account.
+            </Text>
+            <TextInput
+              value={overrideReason}
+              onChangeText={setOverrideReason}
+              placeholder="e.g. Camera fault; identity confirmed against ID photo by SO Reyes"
+              placeholderTextColor={NEU_DARK.textMuted}
+              multiline
+              maxLength={500}
+              autoFocus
+              style={styles.reasonInput}
+            />
+            <View style={styles.modalActions}>
+              <Pressable style={styles.cancelButton} onPress={closeOverrideDialog}>
+                <Text style={styles.cancelText}>Cancel</Text>
+              </Pressable>
+              <Pressable
+                style={styles.confirmOverrideButton}
+                disabled={!!completingId}
+                onPress={() => void handleOverrideComplete()}
+              >
+                <Text style={styles.confirmOverrideText}>
+                  {completingId ? "Completing..." : "Complete Checkout"}
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
       </SafeAreaView>
     </AppBackground>
   );
@@ -944,11 +1037,6 @@ const styles = StyleSheet.create({
     gap: 8,
     marginTop: 4
   },
-  matchSuggestion: {
-    fontSize: 12,
-    color: NEU_DARK.white,
-    fontWeight: "600"
-  },
   matchingRow: {
     flexDirection: "row",
     alignItems: "center",
@@ -959,53 +1047,115 @@ const styles = StyleSheet.create({
     fontSize: 13,
     color: NEU_DARK.textMuted
   },
-  selectorLabel: {
-    marginTop: 6,
+  matchFailedBox: {
+    borderWidth: 1,
+    borderColor: NEU_DARK.amber,
+    backgroundColor: NEU_DARK.amberSoft,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    gap: 4
+  },
+  matchFailedTitle: {
     fontSize: 13,
-    fontWeight: "600",
+    fontWeight: "700",
+    color: NEU_DARK.amber
+  },
+  matchFailedText: {
+    fontSize: 12,
+    lineHeight: 17,
+    color: NEU_DARK.white
+  },
+  matchFailedNote: {
+    fontSize: 11,
+    lineHeight: 16,
     color: NEU_DARK.textMuted
   },
-  selectorRow: {
-    flexDirection: "row",
-    gap: 8
+  // Muted and outlined rather than a filled primary button: completing a
+  // checkout without verification is the exception, and should not look like
+  // the obvious thing to tap.
+  overrideButton: {
+    borderWidth: 1,
+    borderColor: NEU_DARK.amber,
+    borderRadius: 12,
+    paddingVertical: 10,
+    alignItems: "center",
+    backgroundColor: "transparent"
   },
-  selectorButton: {
+  overrideButtonActive: {
+    backgroundColor: NEU_DARK.amberSoft
+  },
+  overrideText: {
+    fontSize: 13,
+    fontWeight: "700",
+    color: NEU_DARK.amber
+  },
+  modalBackdrop: {
     flex: 1,
-    paddingVertical: 8,
-    borderRadius: 10,
+    backgroundColor: "rgba(3, 15, 9, 0.75)",
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 24
+  },
+  modalCard: {
+    width: "100%",
+    maxWidth: 420,
+    borderWidth: 1,
+    borderColor: NEU_DARK.cardBorder,
+    borderRadius: 16,
+    padding: 20,
+    gap: 12,
+    backgroundColor: "#0A1F14"
+  },
+  modalTitle: {
+    fontSize: 16,
+    fontWeight: "800",
+    color: NEU_DARK.white
+  },
+  modalBody: {
+    fontSize: 13,
+    lineHeight: 18,
+    color: NEU_DARK.textMuted
+  },
+  reasonInput: {
+    minHeight: 84,
     borderWidth: 1,
     borderColor: NEU_DARK.border,
-    alignItems: "center",
-    backgroundColor: "rgba(255,255,255,0.05)"
-  },
-  selectorActive: {
-    borderColor: NEU_DARK.emerald,
-    backgroundColor: NEU_DARK.emeraldSoft
-  },
-  selectorText: {
-    fontSize: 12,
-    color: NEU_DARK.white,
-    fontWeight: "600"
-  },
-  completeButton: {
-    marginTop: 8,
-    paddingVertical: 10,
     borderRadius: 12,
-    backgroundColor: NEU_DARK.emeraldStrong,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    textAlignVertical: "top",
+    backgroundColor: NEU_DARK.inputBg,
+    color: NEU_DARK.white,
+    fontSize: 13
+  },
+  modalActions: {
+    flexDirection: "row",
+    gap: 12
+  },
+  cancelButton: {
+    flex: 1,
+    paddingVertical: 11,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: NEU_DARK.border,
     alignItems: "center"
   },
-  completeButtonDisabled: {
-    opacity: 0.5
+  cancelText: {
+    fontSize: 13,
+    fontWeight: "700",
+    color: NEU_DARK.white
   },
-  completeButtonActive: {
-    backgroundColor: "#0C8A62"
+  confirmOverrideButton: {
+    flex: 1,
+    paddingVertical: 11,
+    borderRadius: 12,
+    backgroundColor: NEU_DARK.amberStrong,
+    alignItems: "center"
   },
-  completeText: {
-    color: "#04150C",
-    fontSize: 14,
-    fontWeight: "700"
-  },
-  completeTextActive: {
+  confirmOverrideText: {
+    fontSize: 13,
+    fontWeight: "700",
     color: "#04150C"
   }
 });
