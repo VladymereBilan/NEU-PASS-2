@@ -2,7 +2,8 @@
 
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { requireAdmin } from "@/lib/requireAdmin";
+import { requireAdmin, requireAdminActor } from "@/lib/requireAdmin";
+import { requireReason, writeAuditLog } from "@/lib/auditLog";
 import { adminUsernameToEmail, guardUsernameToEmail, isSuperuserUsername } from "@/lib/syntheticAuth";
 import { escapeLikePattern } from "@/lib/likeEscape";
 import { passwordPolicyError } from "@/lib/passwordPolicy";
@@ -137,7 +138,7 @@ export async function createGuardAccount(input: {
   password: string;
   accountStatus: AccountStatus;
 }) {
-  await requireAdmin();
+  const actor = await requireAdminActor();
 
   const fullName = input.fullName.trim();
   const username = input.username.trim();
@@ -153,7 +154,7 @@ export async function createGuardAccount(input: {
   const passwordError = passwordPolicyError(password);
   if (passwordError) throw new Error(passwordError);
 
-  return createManagedAccount({
+  const created = await createManagedAccount({
     accountType: "guard",
     fullName,
     username,
@@ -162,12 +163,45 @@ export async function createGuardAccount(input: {
     toEmail: guardUsernameToEmail,
     duplicateMessage: "A guard account already exists for this username."
   });
+
+  await writeAuditLog({
+    action: "Guard account created",
+    actorId: actor.userId,
+    actorLabel: actor.actorLabel,
+    targetType: "guard_account",
+    targetId: created.id,
+    reason: `Guard account created by ${actor.actorLabel}.`,
+    details: {
+      targetLabel: `${username} (${fullName})`,
+      after: { accountType: "guard", accountStatus: input.accountStatus }
+    }
+  });
+
+  return created;
 }
 
-export async function setGuardAccountStatus(id: string, status: AccountStatus) {
-  await requireAdmin();
+// `reason` is required rather than optional: blocking a guard takes away a
+// working account mid-shift, and "who did this and why" is the whole point of
+// recording it. Validated server-side, not just in the UI, because a Server
+// Action is reachable directly over the network.
+export async function setGuardAccountStatus(id: string, status: AccountStatus, reason: string) {
+  const actor = await requireAdminActor();
+  const auditReason = requireReason(
+    reason,
+    status === "Blocked" ? "block this guard account" : "unblock this guard account"
+  );
 
   const admin = createAdminClient();
+
+  // Read the row first so the audit entry can name the account and record the
+  // status it actually moved from, instead of only where it ended up.
+  const { data: targetProfile } = await admin
+    .from("profiles")
+    .select("username, full_name, account_status")
+    .eq("id", id)
+    .eq("account_type", "guard")
+    .maybeSingle();
+
   const { error } = await admin
     .from("profiles")
     .update({ account_status: status })
@@ -175,6 +209,22 @@ export async function setGuardAccountStatus(id: string, status: AccountStatus) {
     .eq("account_type", "guard");
 
   if (error) throw new Error(error.message);
+
+  await writeAuditLog({
+    action: status === "Blocked" ? "Guard account blocked" : "Guard account unblocked",
+    actorId: actor.userId,
+    actorLabel: actor.actorLabel,
+    targetType: "guard_account",
+    targetId: id,
+    reason: auditReason,
+    details: {
+      targetLabel: targetProfile
+        ? `${targetProfile.username ?? ""} (${targetProfile.full_name ?? ""})`.trim()
+        : undefined,
+      before: { accountStatus: targetProfile?.account_status ?? "unknown" },
+      after: { accountStatus: status }
+    }
+  });
 }
 
 export async function listAdminAccounts(): Promise<AdminAccount[]> {
@@ -208,7 +258,7 @@ export async function createAdminAccount(input: {
   username: string;
   password: string;
 }) {
-  await requireAdmin();
+  const actor = await requireAdminActor();
 
   const fullName = input.fullName.trim();
   const username = input.username.trim();
@@ -224,7 +274,7 @@ export async function createAdminAccount(input: {
   const passwordError = passwordPolicyError(password);
   if (passwordError) throw new Error(passwordError);
 
-  return createManagedAccount({
+  const created = await createManagedAccount({
     accountType: "admin",
     fullName,
     username,
@@ -233,17 +283,37 @@ export async function createAdminAccount(input: {
     toEmail: adminUsernameToEmail,
     duplicateMessage: "An admin account already exists for this username."
   });
+
+  await writeAuditLog({
+    action: "Admin account created",
+    actorId: actor.userId,
+    actorLabel: actor.actorLabel,
+    targetType: "admin_account",
+    targetId: created.id,
+    reason: `Admin account created by ${actor.actorLabel}.`,
+    details: {
+      targetLabel: `${username} (${fullName})`,
+      after: { accountType: "admin", accountStatus: "Active" }
+    }
+  });
+
+  return created;
 }
 
 // Admins can block one another (e.g. a departing or compromised account) but
 // never their own — otherwise a single admin could lock every admin out at
 // once with no one left able to undo it.
-export async function setAdminAccountStatus(id: string, status: AccountStatus) {
-  const user = await requireAdmin();
+export async function setAdminAccountStatus(id: string, status: AccountStatus, reason: string) {
+  const actor = await requireAdminActor();
 
-  if (id === user.id) {
+  if (id === actor.userId) {
     throw new Error("You cannot change the status of your own account.");
   }
+
+  const auditReason = requireReason(
+    reason,
+    status === "Blocked" ? "block this admin account" : "unblock this admin account"
+  );
 
   const admin = createAdminClient();
 
@@ -252,7 +322,7 @@ export async function setAdminAccountStatus(id: string, status: AccountStatus) {
   // it can't even be hidden-blocked by another admin who somehow has its id.
   const { data: targetProfile } = await admin
     .from("profiles")
-    .select("username")
+    .select("username, full_name, account_status")
     .eq("id", id)
     .maybeSingle();
 
@@ -267,6 +337,22 @@ export async function setAdminAccountStatus(id: string, status: AccountStatus) {
     .eq("account_type", "admin");
 
   if (error) throw new Error(error.message);
+
+  await writeAuditLog({
+    action: status === "Blocked" ? "Admin account blocked" : "Admin account unblocked",
+    actorId: actor.userId,
+    actorLabel: actor.actorLabel,
+    targetType: "admin_account",
+    targetId: id,
+    reason: auditReason,
+    details: {
+      targetLabel: targetProfile
+        ? `${targetProfile.username ?? ""} (${targetProfile.full_name ?? ""})`.trim()
+        : undefined,
+      before: { accountStatus: targetProfile?.account_status ?? "unknown" },
+      after: { accountStatus: status }
+    }
+  });
 }
 
 export async function getOwnAccount(): Promise<{
@@ -296,7 +382,7 @@ export async function getOwnAccount(): Promise<{
 // this is safe to expose without the "which account am I touching" checks
 // the id-taking functions below need.
 export async function updateOwnRecoveryEmail(email: string) {
-  const user = await requireAdmin();
+  const actor = await requireAdminActor();
 
   const trimmed = email.trim();
   if (trimmed && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
@@ -307,16 +393,31 @@ export async function updateOwnRecoveryEmail(email: string) {
   const { error } = await admin
     .from("profiles")
     .update({ recovery_email: trimmed || null })
-    .eq("id", user.id);
+    .eq("id", actor.userId);
 
   if (error) throw new Error(error.message);
+
+  // Audited because this address is where a password-reset link is sent —
+  // changing it changes who can take over the account. The address itself is
+  // deliberately not recorded in the audit row; that the recovery email was
+  // changed, by whom, and when is what matters, and the log is readable by
+  // every other admin.
+  await writeAuditLog({
+    action: trimmed ? "Admin recovery email updated" : "Admin recovery email cleared",
+    actorId: actor.userId,
+    actorLabel: actor.actorLabel,
+    targetType: "admin_account",
+    targetId: actor.userId,
+    reason: `Recovery email ${trimmed ? "updated" : "cleared"} by ${actor.actorLabel} on their own account.`,
+    details: { targetLabel: actor.actorLabel }
+  });
 }
 
 // Shared by both guard and admin rows. Only ever targets a profile this
 // admin console itself manages — never a visitor — since a Server Action is
 // reachable directly over the network and the caller controls `id`.
 export async function resetAccountPassword(id: string, newPassword: string) {
-  await requireAdmin();
+  const actor = await requireAdminActor();
 
   const password = newPassword.trim();
   const passwordError = passwordPolicyError(password);
@@ -325,7 +426,7 @@ export async function resetAccountPassword(id: string, newPassword: string) {
   const admin = createAdminClient();
   const { data: targetProfile } = await admin
     .from("profiles")
-    .select("account_type, username")
+    .select("account_type, username, full_name")
     .eq("id", id)
     .maybeSingle();
 
@@ -339,4 +440,19 @@ export async function resetAccountPassword(id: string, newPassword: string) {
 
   const { error } = await admin.auth.admin.updateUserById(id, { password });
   if (error) throw new Error(error.message);
+
+  // Auto-generated reason: unlike block/unblock there is no judgement call to
+  // capture here, and the password itself must obviously never be recorded.
+  await writeAuditLog({
+    action: "Account password reset",
+    actorId: actor.userId,
+    actorLabel: actor.actorLabel,
+    targetType: targetProfile.account_type === "admin" ? "admin_account" : "guard_account",
+    targetId: id,
+    reason: `Password reset by ${actor.actorLabel}.`,
+    details: {
+      targetLabel: `${targetProfile.username ?? ""} (${targetProfile.full_name ?? ""})`.trim(),
+      accountType: targetProfile.account_type
+    }
+  });
 }

@@ -10,7 +10,8 @@ import { createClient } from "@/lib/supabase/server";
 // the caller is a signed-in admin before touching the service_role client.
 // Never skip this just because the page that calls it happens to be behind
 // the (protected) layout's own check.
-export async function requireAdmin() {
+
+async function loadActiveAdmin() {
   const supabase = await createClient();
   const {
     data: { user }
@@ -22,7 +23,7 @@ export async function requireAdmin() {
 
   const { data: profile } = await supabase
     .from("profiles")
-    .select("account_type, account_status")
+    .select("account_type, account_status, username, full_name")
     .eq("id", user.id)
     .maybeSingle();
 
@@ -34,5 +35,26 @@ export async function requireAdmin() {
     throw new Error("Your admin account has been blocked.");
   }
 
+  return { user, profile };
+}
+
+export async function requireAdmin() {
+  const { user } = await loadActiveAdmin();
   return user;
+}
+
+// Same gate as requireAdmin(), but also returns the label to record as the
+// acting personnel on an audit row. Prefers the username (what an admin signs
+// in with and recognizes) over the synthetic internal email, which is an
+// implementation detail nobody should see in a log.
+export async function requireAdminActor(): Promise<{
+  userId: string;
+  actorLabel: string;
+}> {
+  const { user, profile } = await loadActiveAdmin();
+
+  return {
+    userId: user.id,
+    actorLabel: profile?.username?.trim() || profile?.full_name?.trim() || "admin"
+  };
 }

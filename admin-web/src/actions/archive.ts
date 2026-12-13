@@ -1,7 +1,8 @@
 "use server";
 
 import { createAdminClient } from "@/lib/supabase/admin";
-import { requireAdmin } from "@/lib/requireAdmin";
+import { requireAdminActor } from "@/lib/requireAdmin";
+import { writeAuditLog } from "@/lib/auditLog";
 
 // Manually triggers the "monthly-archive" Edge Function (see
 // supabase/functions/monthly-archive/index.ts) on demand — the same
@@ -15,7 +16,7 @@ import { requireAdmin } from "@/lib/requireAdmin";
 // active admin first — Server Actions are reachable directly over the
 // network regardless of which page renders their trigger button.
 export async function runMonthlyArchiveNow(): Promise<{ message: string }> {
-  await requireAdmin();
+  const actor = await requireAdminActor();
 
   const admin = createAdminClient();
   const { data, error } = await admin.functions.invoke("monthly-archive", {
@@ -30,5 +31,20 @@ export async function runMonthlyArchiveNow(): Promise<{ message: string }> {
     throw new Error(data.error);
   }
 
-  return { message: data?.message ?? "Archive run completed." };
+  const message = data?.message ?? "Archive run completed.";
+
+  // An off-cycle archive purges live visitor_registrations rows, so who forced
+  // it and when is worth recording even though the Edge Function has its own
+  // logs — those are not visible from the admin console.
+  await writeAuditLog({
+    action: "Monthly archive run manually",
+    actorId: actor.userId,
+    actorLabel: actor.actorLabel,
+    targetType: "visitor_registrations",
+    targetId: null,
+    reason: `Off-cycle archive and purge triggered by ${actor.actorLabel}.`,
+    details: { targetLabel: "Visitor registrations", result: message }
+  });
+
+  return { message };
 }

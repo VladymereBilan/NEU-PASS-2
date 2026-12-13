@@ -16,6 +16,7 @@ import {
   type GuardAccount
 } from "@/actions/accounts";
 import { ConfirmButton } from "@/components/ConfirmButton";
+import { ReasonConfirmButton } from "@/components/ReasonConfirmButton";
 import { EyeIcon, EyeOffIcon, SearchIcon } from "@/components/icons";
 import { passwordPolicyError } from "@/lib/passwordPolicy";
 import { usernamePolicyError } from "@/lib/usernamePolicy";
@@ -238,9 +239,9 @@ function GuardAccountsSection({
     }
   };
 
-  const toggleStatus = async (account: GuardAccount) => {
+  const toggleStatus = async (account: GuardAccount, reason: string) => {
     const nextStatus: AccountStatus = account.accountStatus === "Active" ? "Blocked" : "Active";
-    await setGuardAccountStatus(account.id, nextStatus);
+    await setGuardAccountStatus(account.id, nextStatus, reason);
     await onChanged();
   };
 
@@ -314,7 +315,7 @@ function GuardAccountsSection({
               username={account.username}
               status={account.accountStatus}
               role="Guard"
-              onToggleStatus={() => toggleStatus(account)}
+              onToggleStatus={(reason) => toggleStatus(account, reason)}
               onResetPassword={(newPassword) => resetAccountPassword(account.id, newPassword)}
             />
           ))}
@@ -355,9 +356,9 @@ function AdminAccountsSection({
     })();
   }, []);
 
-  const toggleStatus = async (account: AdminAccount) => {
+  const toggleStatus = async (account: AdminAccount, reason: string) => {
     const nextStatus: AccountStatus = account.accountStatus === "Active" ? "Blocked" : "Active";
-    await setAdminAccountStatus(account.id, nextStatus);
+    await setAdminAccountStatus(account.id, nextStatus, reason);
     await onChanged();
   };
 
@@ -441,7 +442,9 @@ function AdminAccountsSection({
               status={account.accountStatus}
               role="Administrator"
               isSelf={ownId === account.id}
-              onToggleStatus={ownId === account.id ? undefined : () => toggleStatus(account)}
+              onToggleStatus={
+                ownId === account.id ? undefined : (reason) => toggleStatus(account, reason)
+              }
               onResetPassword={(newPassword) => resetAccountPassword(account.id, newPassword)}
             />
           ))}
@@ -469,7 +472,7 @@ function AccountRow({
   status?: AccountStatus;
   role: string;
   isSelf?: boolean;
-  onToggleStatus?: () => Promise<void>;
+  onToggleStatus?: (reason: string) => Promise<void>;
   onResetPassword: (newPassword: string) => Promise<void>;
 }) {
   const [resetting, setResetting] = useState(false);
@@ -478,22 +481,6 @@ function AccountRow({
   const [resetError, setResetError] = useState("");
   const [resetMessage, setResetMessage] = useState("");
   const [saving, setSaving] = useState(false);
-  const [statusSaving, setStatusSaving] = useState(false);
-  const [statusError, setStatusError] = useState("");
-
-  const handleToggleStatus = async () => {
-    if (!onToggleStatus || statusSaving) return;
-    try {
-      setStatusSaving(true);
-      setStatusError("");
-      await onToggleStatus();
-    } catch (exception) {
-      setStatusError(exception instanceof Error ? exception.message : "Unable to update account status.");
-    } finally {
-      setStatusSaving(false);
-    }
-  };
-
   const openReset = () => {
     setResetting((value) => !value);
     setResetError("");
@@ -552,16 +539,30 @@ function AccountRow({
             </span>
           ) : null}
           {onToggleStatus ? (
-            <ConfirmButton
-              label={statusSaving ? "Saving..." : status === "Active" ? "Block" : "Unblock"}
+            // Blocking an account takes a working login away mid-shift, so the
+            // confirmation step also collects the reason that goes on the audit
+            // row. The panel is w-full and the row is flex-wrap, so it opens
+            // onto its own line rather than squeezing the row.
+            <ReasonConfirmButton
+              label={status === "Active" ? "Block" : "Unblock"}
+              title={status === "Active" ? `Reason for blocking @${username}` : `Reason for unblocking @${username}`}
               confirmLabel={status === "Active" ? "Confirm Block" : "Confirm Unblock"}
-              disabled={statusSaving}
-              onConfirm={() => void handleToggleStatus()}
+              placeholder={
+                status === "Active"
+                  ? "e.g. Resigned; account no longer in use"
+                  : "e.g. Returned from leave; access restored"
+              }
+              onConfirm={onToggleStatus}
               className={`rounded-2xl px-3.5 py-2.5 text-sm font-semibold disabled:cursor-not-allowed disabled:opacity-60 ${
                 status === "Active"
                   ? "border border-emerald-500/20 bg-white/5 text-white hover:bg-white/10"
                   : "bg-emerald-500 text-[#04150c] hover:bg-emerald-400"
               }`}
+              confirmClassName={
+                status === "Active"
+                  ? "rounded-2xl bg-red-500 px-4 py-2.5 text-sm font-semibold text-white hover:bg-red-400 disabled:cursor-not-allowed disabled:opacity-60"
+                  : "rounded-2xl bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-[#04150c] hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-60"
+              }
             />
           ) : isSelf ? (
             <span className="rounded-2xl border border-emerald-500/10 bg-white/5 px-3.5 py-2.5 text-sm font-medium text-gray-500">
@@ -604,10 +605,6 @@ function AccountRow({
             className="rounded-2xl bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-[#04150c] hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-60"
           />
         </div>
-      ) : null}
-
-      {statusError ? (
-        <p className="mt-2 text-sm font-medium text-red-400">{statusError}</p>
       ) : null}
 
       {resetError ? (

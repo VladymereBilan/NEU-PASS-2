@@ -8,14 +8,55 @@ import { toOrIlikePattern } from "@/lib/likeEscape";
 // the log_visitor_registration_change trigger, and renaming it would mean
 // editing that trigger for no user-visible gain. The UI calls it "Personnel"
 // everywhere instead.
+//
+// `reason` and `details` were added by
+// supabase/audit-log-details-migration.sql and are null on every row written
+// before that, which is why every read below treats them as optional.
 type AuditLogRow = {
   id: string;
   action: string;
   actor_label: string;
   created_at: string;
+  target_type: string | null;
+  target_id: string | null;
+  reason: string | null;
+  details: AuditLogDetails | null;
 };
 
+type AuditLogDetails = {
+  targetLabel?: unknown;
+  before?: unknown;
+  after?: unknown;
+} & Record<string, unknown>;
+
 const PAGE_SIZE = 25;
+
+const SELECTED_COLUMNS =
+  "id, action, actor_label, created_at, target_type, target_id, reason, details";
+
+// Keys rendered by their own dedicated UI below, so the generic
+// "everything else" list must skip them rather than repeating them.
+const HANDLED_DETAIL_KEYS = new Set(["targetLabel", "before", "after"]);
+
+function formatDetailValue(value: unknown): string {
+  if (value === null || value === undefined) return "-";
+  if (typeof value === "string") return value || "-";
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  return JSON.stringify(value);
+}
+
+// "accountStatus" -> "Account Status", so before/after field names read as
+// labels without having to hand-maintain a translation table.
+function humanizeKey(key: string): string {
+  const spaced = key.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/[_-]+/g, " ");
+  return spaced.charAt(0).toUpperCase() + spaced.slice(1);
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
 
 export default function AuditLogsPage() {
   const [logs, setLogs] = useState<AuditLogRow[]>([]);
@@ -25,6 +66,7 @@ export default function AuditLogsPage() {
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [page, setPage] = useState(0);
+  const [expandedId, setExpandedId] = useState<string | null>(null);
 
   useEffect(() => {
     const timeout = setTimeout(() => setDebouncedSearch(search), 350);
@@ -39,19 +81,24 @@ export default function AuditLogsPage() {
     let cancelled = false;
     setLoading(true);
     setError("");
+    // Collapse on navigation: the expanded row is identified by id, and after
+    // a page change that id is no longer on screen.
+    setExpandedId(null);
 
     const supabase = createClient();
     const from = page * PAGE_SIZE;
     const to = from + PAGE_SIZE - 1;
 
-    let query = supabase
-      .from("audit_logs")
-      .select("id, action, actor_label, created_at", { count: "exact" });
+    let query = supabase.from("audit_logs").select(SELECTED_COLUMNS, { count: "exact" });
 
     const trimmed = debouncedSearch.trim();
     if (trimmed) {
       const pattern = toOrIlikePattern(trimmed);
-      query = query.or(`action.ilike.${pattern},actor_label.ilike.${pattern}`);
+      // `reason` is searched alongside action/personnel so an admin can find
+      // an entry by why it happened, which is often all they remember.
+      query = query.or(
+        `action.ilike.${pattern},actor_label.ilike.${pattern},reason.ilike.${pattern}`
+      );
     }
 
     query
@@ -62,7 +109,7 @@ export default function AuditLogsPage() {
         if (fetchError) {
           setError("Unable to load audit logs.");
         } else {
-          setLogs((data ?? []) as AuditLogRow[]);
+          setLogs((data ?? []) as unknown as AuditLogRow[]);
           setTotalCount(count ?? 0);
         }
         setLoading(false);
@@ -81,13 +128,14 @@ export default function AuditLogsPage() {
         <div>
           <h2 className="text-lg font-bold text-white">Audit Logs</h2>
           <p className="text-sm text-gray-400">
-            Admin actions and visitor workflow events, captured automatically.
+            Admin actions and visitor workflow events, captured automatically. Select an entry to
+            see its details.
           </p>
         </div>
         <input
           value={search}
           onChange={(event) => setSearch(event.target.value)}
-          placeholder="Search action or personnel"
+          placeholder="Search action, personnel or reason"
           className="w-full max-w-xs rounded-2xl border border-emerald-500/20 bg-white/5 px-4 py-3 text-white outline-none placeholder:text-gray-500 focus:border-emerald-400 focus:ring-4 focus:ring-emerald-500/20"
         />
       </div>
@@ -101,18 +149,12 @@ export default function AuditLogsPage() {
           <div className="py-10 text-center text-gray-400">No matching audit log entries.</div>
         ) : (
           logs.map((log) => (
-            <div
+            <AuditLogEntry
               key={log.id}
-              className="flex flex-col gap-1 rounded-2xl border border-emerald-500/15 bg-white/5 px-4 py-3 md:flex-row md:items-center md:justify-between"
-            >
-              <div>
-                <div className="font-medium text-white">{log.action}</div>
-                <div className="text-sm text-gray-400">Personnel: {log.actor_label}</div>
-              </div>
-              <div className="text-sm text-gray-300">
-                {new Date(log.created_at).toLocaleString()}
-              </div>
-            </div>
+              log={log}
+              expanded={expandedId === log.id}
+              onToggle={() => setExpandedId((current) => (current === log.id ? null : log.id))}
+            />
           ))
         )}
       </div>
@@ -144,6 +186,160 @@ export default function AuditLogsPage() {
           </div>
         </div>
       ) : null}
+    </div>
+  );
+}
+
+function AuditLogEntry({
+  log,
+  expanded,
+  onToggle
+}: {
+  log: AuditLogRow;
+  expanded: boolean;
+  onToggle: () => void;
+}) {
+  const details = log.details ?? null;
+  const targetLabel =
+    typeof details?.targetLabel === "string" && details.targetLabel.trim()
+      ? details.targetLabel.trim()
+      : null;
+  const before = asRecord(details?.before);
+  const after = asRecord(details?.after);
+  const extraKeys = details
+    ? Object.keys(details).filter((key) => !HANDLED_DETAIL_KEYS.has(key))
+    : [];
+
+  // Rows written before the reason/details migration have none of this. Say so
+  // plainly rather than rendering an empty panel that looks broken.
+  const hasDetails = Boolean(
+    log.reason || targetLabel || log.target_type || before || after || extraKeys.length > 0
+  );
+
+  return (
+    <div className="rounded-2xl border border-emerald-500/15 bg-white/5">
+      <button
+        type="button"
+        onClick={onToggle}
+        aria-expanded={expanded}
+        className="flex w-full items-center gap-3 px-4 py-3 text-left transition hover:bg-white/5"
+      >
+        <svg
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          aria-hidden="true"
+          className={`h-4 w-4 shrink-0 text-emerald-400 transition-transform ${
+            expanded ? "rotate-90" : ""
+          }`}
+        >
+          <path strokeLinecap="round" strokeLinejoin="round" d="M9 6l6 6-6 6" />
+        </svg>
+
+        <div className="min-w-0 flex-1">
+          <div className="font-medium text-white">{log.action}</div>
+          <div className="truncate text-sm text-gray-400">
+            Personnel: {log.actor_label}
+            {targetLabel ? <span className="text-gray-500"> · {targetLabel}</span> : null}
+          </div>
+        </div>
+
+        <div className="shrink-0 text-right text-sm text-gray-300">
+          {new Date(log.created_at).toLocaleString()}
+        </div>
+      </button>
+
+      {expanded ? (
+        <div className="border-t border-emerald-500/15 px-4 py-3">
+          {hasDetails ? (
+            <dl className="space-y-2.5 text-sm">
+              <DetailRow label="Reason" value={log.reason || "Not recorded"} />
+              <DetailRow
+                label="Target"
+                value={
+                  targetLabel
+                    ? `${targetLabel}${log.target_type ? ` (${humanizeKey(log.target_type)})` : ""}`
+                    : log.target_type
+                      ? `${humanizeKey(log.target_type)}${log.target_id ? ` · ${log.target_id}` : ""}`
+                      : "Not recorded"
+                }
+              />
+              <DetailRow label="Personnel" value={log.actor_label} />
+              <DetailRow label="Timestamp" value={new Date(log.created_at).toLocaleString()} />
+
+              {before || after ? <ChangeTable before={before} after={after} /> : null}
+
+              {extraKeys.map((key) => (
+                <DetailRow
+                  key={key}
+                  label={humanizeKey(key)}
+                  value={formatDetailValue(details?.[key])}
+                />
+              ))}
+            </dl>
+          ) : (
+            <p className="text-sm text-gray-500">No additional details</p>
+          )}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function DetailRow({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="flex flex-col gap-0.5 sm:flex-row sm:gap-3">
+      <dt className="w-36 shrink-0 text-xs font-semibold uppercase tracking-[0.14em] text-gray-500">
+        {label}
+      </dt>
+      <dd className="min-w-0 break-words text-gray-300">{value}</dd>
+    </div>
+  );
+}
+
+// Before/after are rendered as one table keyed by the union of both sides'
+// fields, so a field present on only one side still shows up (with "-" for the
+// side it is missing from) instead of being silently dropped.
+function ChangeTable({
+  before,
+  after
+}: {
+  before: Record<string, unknown> | null;
+  after: Record<string, unknown> | null;
+}) {
+  const keys = Array.from(new Set([...Object.keys(before ?? {}), ...Object.keys(after ?? {})]));
+  if (keys.length === 0) return null;
+
+  return (
+    <div className="pt-1">
+      <div className="mb-2 text-xs font-semibold uppercase tracking-[0.14em] text-gray-500">
+        Changes
+      </div>
+      <div className="overflow-x-auto">
+        <table className="w-full min-w-[320px] text-left text-sm">
+          <thead>
+            <tr className="text-xs uppercase tracking-[0.12em] text-gray-500">
+              <th className="pb-1.5 pr-4 font-semibold">Field</th>
+              <th className="pb-1.5 pr-4 font-semibold">Before</th>
+              <th className="pb-1.5 font-semibold">After</th>
+            </tr>
+          </thead>
+          <tbody>
+            {keys.map((key) => (
+              <tr key={key} className="border-t border-emerald-500/10">
+                <td className="py-1.5 pr-4 text-gray-400">{humanizeKey(key)}</td>
+                <td className="py-1.5 pr-4 text-gray-300">
+                  {formatDetailValue(before?.[key])}
+                </td>
+                <td className="py-1.5 font-medium text-emerald-300">
+                  {formatDetailValue(after?.[key])}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }
