@@ -238,6 +238,17 @@ export default function PendingVerificationsScreen() {
               </View>
             </View>
 
+            {/* Visitors keep their own ID. Compare the two photos above to
+                confirm identity and approve — there is nothing to collect
+                from the visitor and nothing to hand back at checkout, where
+                facial verification confirms the person leaving is the person
+                who entered. */}
+            <Text style={styles.policyNote}>
+              Do not collect the visitor&apos;s ID — they keep it. Compare the ID and face photos
+              above to confirm identity; facial verification at checkout confirms the person
+              leaving is the person who entered.
+            </Text>
+
             <View style={styles.actionRow}>
               <Pressable
                 style={[
@@ -354,6 +365,17 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: "600",
     color: NEU_DARK.textMuted
+  },
+  policyNote: {
+    fontSize: 12,
+    lineHeight: 17,
+    color: NEU_DARK.emerald,
+    borderWidth: 1,
+    borderColor: NEU_DARK.cardBorder,
+    backgroundColor: NEU_DARK.emeraldSoft,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10
   },
   thumbnail: {
     width: "100%",

@@ -70,6 +70,19 @@ function VisitConsentPageInner() {
           </p>
         </div>
 
+        {/* NEU-Pass does not take custody of a visitor's ID — facial
+            verification at checkout is what confirms the person leaving is the
+            person who entered. Said plainly here because the previous manual
+            logbook process at the gate did require leaving an ID behind, so
+            visitors arrive expecting to. */}
+        <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-4">
+          <p className="text-sm font-semibold text-emerald-300">Keep your ID with you</p>
+          <p className="mt-1 text-sm leading-relaxed text-gray-400">
+            You do not need to leave your ID with the guard. You only photograph it here so we can
+            read your details — your identity is verified by facial verification instead.
+          </p>
+        </div>
+
         {declined ? (
           <div className="rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-3 text-sm font-medium text-red-300">
             <p>
