@@ -4,6 +4,10 @@ import { useEffect, useState } from "react";
 import { createClient } from "@/lib/supabase/client";
 import { toOrIlikePattern } from "@/lib/likeEscape";
 
+// `actor_label` is the database column name and stays as-is — it is written by
+// the log_visitor_registration_change trigger, and renaming it would mean
+// editing that trigger for no user-visible gain. The UI calls it "Personnel"
+// everywhere instead.
 type AuditLogRow = {
   id: string;
   action: string;
@@ -83,7 +87,7 @@ export default function AuditLogsPage() {
         <input
           value={search}
           onChange={(event) => setSearch(event.target.value)}
-          placeholder="Search logs"
+          placeholder="Search action or personnel"
           className="w-full max-w-xs rounded-2xl border border-emerald-500/20 bg-white/5 px-4 py-3 text-white outline-none placeholder:text-gray-500 focus:border-emerald-400 focus:ring-4 focus:ring-emerald-500/20"
         />
       </div>
@@ -103,7 +107,7 @@ export default function AuditLogsPage() {
             >
               <div>
                 <div className="font-medium text-white">{log.action}</div>
-                <div className="text-sm text-gray-400">Actor: {log.actor_label}</div>
+                <div className="text-sm text-gray-400">Personnel: {log.actor_label}</div>
               </div>
               <div className="text-sm text-gray-300">
                 {new Date(log.created_at).toLocaleString()}
