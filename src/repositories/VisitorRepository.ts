@@ -32,6 +32,9 @@ function mapRow(row: any): VisitorRegistration {
     checkoutRequestedAt: row.checkout_requested_at || "",
     timeOut: row.time_out || "",
     faceCheckoutVerificationStatus: row.face_checkout_verification_status || "",
+    redListFaceMatchScore:
+      typeof row.red_list_face_match_score === "number" ? row.red_list_face_match_score : null,
+    redListFaceMatchEntryId: row.red_list_face_match_entry_id || "",
     createdAt: row.created_at
   };
 }
@@ -165,6 +168,32 @@ export async function getCompletedVisitorsPage(
     visitors: rows.slice(0, limit).map(mapRow),
     hasMore: rows.length > limit
   };
+}
+
+// Guards have a SELECT-only policy on visitor_red_list (see
+// supabase/red-list-migration.sql); there is no insert/update/delete policy
+// for them, so this is the only thing the guard app can do with the table.
+// `removed_at is null` is the "still barred" filter — entries are lifted, not
+// deleted.
+export async function getActiveRedListEntries() {
+  const { data, error } = await supabase
+    .from("visitor_red_list")
+    .select("id, full_name, id_type, id_number, id_number_normalized, reason, added_by_label, created_at")
+    .is("removed_at", null)
+    .order("created_at", { ascending: false });
+
+  if (error) throw new Error(error.message);
+
+  return (data || []).map((row: any) => ({
+    id: row.id,
+    fullName: row.full_name,
+    idType: row.id_type,
+    idNumber: row.id_number,
+    idNumberNormalized: row.id_number_normalized || "",
+    reason: row.reason,
+    addedByLabel: row.added_by_label,
+    createdAt: row.created_at
+  }));
 }
 
 export async function approveVisitor(id: string) {

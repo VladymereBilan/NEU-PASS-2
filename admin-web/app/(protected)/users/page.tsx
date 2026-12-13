@@ -17,6 +17,7 @@ import {
 } from "@/actions/accounts";
 import { ConfirmButton } from "@/components/ConfirmButton";
 import { ReasonConfirmButton } from "@/components/ReasonConfirmButton";
+import { RedListSection } from "@/components/RedListSection";
 import { EyeIcon, EyeOffIcon, SearchIcon } from "@/components/icons";
 import { passwordPolicyError } from "@/lib/passwordPolicy";
 import { usernamePolicyError } from "@/lib/usernamePolicy";
@@ -60,6 +61,11 @@ export default function UsersPage() {
         </div>
         <div className="space-y-6">
           <AdminAccountsSection admins={admins} loading={loading} onChanged={refresh} />
+          {/* Fills the empty right column below Admin Accounts, so it lines up
+              with the guard roster on the left. Manages its own data — it has
+              nothing to do with the guard/admin account lists this page's
+              refresh() loads. */}
+          <RedListSection />
         </div>
       </div>
     </div>

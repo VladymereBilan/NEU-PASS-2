@@ -1,6 +1,9 @@
 "use server";
 
 import { createClient } from "@/lib/supabase/server";
+import { createAdminClient } from "@/lib/supabase/admin";
+import { writeAuditLog } from "@/lib/auditLog";
+import { normalizeIdNumberForMatching } from "@/lib/redListMatching";
 import {
   ACCOMPANYING_MINORS_MAX,
   BUILDING_OPTIONS,
@@ -111,6 +114,102 @@ async function checkDuplicateFace(
     return { duplicate: data.duplicate === true };
   } catch {
     return { duplicate: false };
+  }
+}
+
+// Red list enforcement (see supabase/red-list-migration.sql).
+//
+// Matched on the normalized ID number ALONE, not on id_type + id_number.
+// The red list is about a person; the ID number is the token that identifies
+// them. Requiring the type label to match too would hand anyone a trivial
+// bypass — pick "Other Government-Issued ID" instead of "Postal ID" for the
+// same physical card and the match evaporates. The stored id_type is kept for
+// display and for the audit record, just not as part of the key.
+//
+// Read with the service_role client, not the visitor's own session: RLS
+// correctly gives a visitor no access to this table at all, and that is what
+// keeps the list — and the fact of being on it — invisible to them.
+//
+// Fails CLOSED, unlike the face checks below. A lookup against one indexed
+// local table is not an external dependency that can plausibly be down, so a
+// failure here is far more likely to be a bug than an outage, and admitting a
+// barred visitor is worse than making a legitimate one see the guard.
+async function findRedListEntry(
+  idNumber: string
+): Promise<
+  | { status: "clear" }
+  | { status: "listed"; entryId: string; reason: string; fullName: string }
+  | { status: "error" }
+> {
+  const normalized = normalizeIdNumberForMatching(idNumber);
+  if (!normalized) return { status: "clear" };
+
+  try {
+    const admin = createAdminClient();
+    const { data, error } = await admin
+      .from("visitor_red_list")
+      .select("id, full_name, reason")
+      .eq("id_number_normalized", normalized)
+      .is("removed_at", null)
+      .limit(1)
+      .maybeSingle();
+
+    if (error) {
+      console.error("[redList] enforcement lookup failed", { message: error.message });
+      return { status: "error" };
+    }
+    if (!data) return { status: "clear" };
+
+    return {
+      status: "listed",
+      entryId: data.id,
+      reason: data.reason,
+      fullName: data.full_name
+    };
+  } catch (exception) {
+    console.error("[redList] enforcement lookup threw", {
+      message: exception instanceof Error ? exception.message : String(exception)
+    });
+    return { status: "error" };
+  }
+}
+
+// Face-based red-list check. Deliberately a FLAG, not a block: the result is
+// stored on the registration row and shown to the guard on the Pending screen,
+// where a person decides. A Rekognition false positive must never deny entry
+// on its own.
+//
+// Skipped entirely when no active entry has a face photo, so a university with
+// an empty red list pays nothing for this — no Edge Function invocation, no
+// Rekognition call. Fails open, like checkFacePresent/checkDuplicateFace.
+async function checkRedListFace(
+  supabase: Awaited<ReturnType<typeof createClient>>,
+  faceImagePath: string
+): Promise<{ score: number | null; entryId: string | null }> {
+  const empty = { score: null, entryId: null };
+
+  try {
+    const admin = createAdminClient();
+    const { count, error: countError } = await admin
+      .from("visitor_red_list")
+      .select("id", { count: "exact", head: true })
+      .is("removed_at", null)
+      .not("face_image_path", "is", null);
+
+    if (countError || !count) return empty;
+
+    const { data, error } = await supabase.functions.invoke<{
+      success: boolean;
+      matched: boolean;
+      similarity: number | null;
+      entryId: string | null;
+    }>("check-red-list-face", { body: { faceImagePath } });
+
+    if (error || !data?.success || !data.matched) return empty;
+
+    return { score: data.similarity, entryId: data.entryId };
+  } catch {
+    return empty;
   }
 }
 
@@ -251,6 +350,42 @@ export async function submitVisitorRegistration(
     return { error: "ID or face photo does not belong to this session." };
   }
 
+  // Checked before the paid AWS calls below: a barred visitor shouldn't cost
+  // a Rekognition invocation, and this is the cheapest check of the three.
+  const redList = await findRedListEntry(input.idNumber.trim());
+
+  if (redList.status === "error") {
+    return {
+      error:
+        "We couldn't complete your registration right now. Please proceed to the guard on duty at the gate."
+    };
+  }
+
+  if (redList.status === "listed") {
+    // The visitor is told to see a guard and nothing more — not that a red
+    // list exists, not why they are on it, not whose decision it was. The
+    // guard has the reason; the visitor should be hearing it from a person.
+    await writeAuditLog({
+      action: "Registration blocked — visitor is on the red list",
+      actorId: userData.user.id,
+      actorLabel: "visitor (web)",
+      targetType: "visitor_red_list",
+      targetId: redList.entryId,
+      reason: redList.reason,
+      details: {
+        targetLabel: `${redList.fullName} · ${input.idType.trim()} ${input.idNumber.trim()}`,
+        attemptedName: input.fullName.trim(),
+        attemptedIdType: input.idType.trim(),
+        attemptedIdNumber: input.idNumber.trim(),
+        building: input.building.trim()
+      }
+    });
+
+    return {
+      error: "Please proceed to the guard on duty at the gate to complete your registration."
+    };
+  }
+
   const facePresence = await checkFacePresent(supabase, input.faceImagePath);
   if (!facePresence.present) {
     return { error: "We couldn't detect a face in your face photo. Please go back and retake it." };
@@ -263,6 +398,8 @@ export async function submitVisitorRegistration(
         "A registration matching your face photo is already active or pending. Please wait for it to be checked out, or check its status if it's yours."
     };
   }
+
+  const redListFace = await checkRedListFace(supabase, input.faceImagePath);
 
   const { error: insertError } = await supabase.from("visitor_registrations").insert({
     visitor_user_id: userData.user.id,
@@ -283,7 +420,11 @@ export async function submitVisitorRegistration(
     face_image_path: input.faceImagePath,
     registration_status: "Pending",
     qr_status: "Inactive",
-    checkout_status: "None"
+    checkout_status: "None",
+    // Null unless a red-list face photo matched. Surfaced as a warning on the
+    // guard's Pending screen, never as an automatic rejection.
+    red_list_face_match_score: redListFace.score,
+    red_list_face_match_entry_id: redListFace.entryId
   });
 
   if (insertError) {

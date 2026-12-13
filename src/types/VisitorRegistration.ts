@@ -52,5 +52,12 @@ export type VisitorRegistration = {
   checkoutRequestedAt: string;
   timeOut: string;
   faceCheckoutVerificationStatus: FaceCheckoutVerificationStatus;
+  // Populated at registration time by the check-red-list-face edge function
+  // when the visitor's face photo matched a red-list entry's stored photo.
+  // Null/empty means no match, or that no face check ran (empty red list, or
+  // no entry with a face photo). A warning for the guard, never an automatic
+  // block — see supabase/red-list-migration.sql.
+  redListFaceMatchScore: number | null;
+  redListFaceMatchEntryId: string;
   createdAt: string;
 };

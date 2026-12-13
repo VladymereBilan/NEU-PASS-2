@@ -19,6 +19,12 @@ import {
   rejectRegistration
 } from "../../src/services/PrototypeRegistrationStore";
 import { getVisitorImageSignedUrl } from "../../src/lib/imageUpload";
+import {
+  findRedListFlag,
+  getActiveRedList,
+  type RedListEntry,
+  type RedListFlag
+} from "../../src/services/RedListService";
 import { DashboardScreen } from "../../src/components/dashboard/DashboardScreen";
 import { StationFilterBar } from "../../src/components/dashboard/StationFilterBar";
 import { useStationFilter } from "../../src/hooks/useStationFilter";
@@ -53,6 +59,8 @@ export default function PendingVerificationsScreen() {
   const { email, signOut } = useAuth();
   const [pending, setPending] = useState<VisitorRegistration[]>([]);
   const [imageUrls, setImageUrls] = useState<Record<string, ImageUrls>>({});
+  const [redList, setRedList] = useState<RedListEntry[]>([]);
+  const [redListUnavailable, setRedListUnavailable] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [refreshHovered, setRefreshHovered] = useState(false);
@@ -74,6 +82,19 @@ export default function PendingVerificationsScreen() {
     try {
       const data = await getPendingRegistrations();
       setPending(data);
+
+      // Loaded here rather than in its own effect so one Refresh re-reads
+      // both — a visitor red-listed a minute ago must not stay unflagged on a
+      // screen the guard has already open. Failure is tolerated: an
+      // unreachable red list must not blank out the pending queue the guard
+      // needs to work, so the flags are simply absent and the screen says so.
+      try {
+        setRedList(await getActiveRedList());
+        setRedListUnavailable(false);
+      } catch {
+        setRedList([]);
+        setRedListUnavailable(true);
+      }
 
       const entries = await Promise.all(
         data.map(async (registration) => {
@@ -99,8 +120,7 @@ export default function PendingVerificationsScreen() {
     }, [refresh])
   );
 
-  const handleApprove = async (id: string) => {
-    if (processing) return;
+  const approveNow = async (id: string) => {
     setProcessing({ id, action: "approve" });
     try {
       await markVisitorActive(id);
@@ -112,6 +132,35 @@ export default function PendingVerificationsScreen() {
     Alert.alert("Visitor approved.");
     await refresh().catch(() => setError("Visitor approved, but the list failed to refresh."));
     setProcessing(null);
+  };
+
+  // A red-list flag does not disable Approve outright — a guard may have been
+  // told by their superior to admit someone, and a face flag can simply be a
+  // Rekognition false positive. It does force one deliberate confirmation that
+  // restates who and why, so admitting a barred visitor can never be a
+  // mis-tap.
+  const handleApprove = async (id: string, flag: RedListFlag | null) => {
+    if (processing) return;
+
+    if (!flag) {
+      await approveNow(id);
+      return;
+    }
+
+    Alert.alert(
+      flag.kind === "id" ? "This visitor is on the red list" : "Possible red list match",
+      `${flag.entry.fullName} — ${flag.entry.reason}
+
+Approving will admit them. Reject instead unless you have been instructed otherwise.`,
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Approve anyway",
+          style: "destructive",
+          onPress: () => void approveNow(id)
+        }
+      ]
+    );
   };
 
   const openRejectDialog = (id: string) => {
@@ -180,6 +229,13 @@ export default function PendingVerificationsScreen() {
 
       <StationFilterBar value={station} onChange={setStation} />
 
+      {redListUnavailable ? (
+        <Text style={styles.redListWarning}>
+          The red list could not be loaded, so red-list warnings are not shown below. Tap Refresh
+          to try again.
+        </Text>
+      ) : null}
+
       {loading ? (
         <Text style={styles.body}>Loading pending registrations...</Text>
       ) : error ? (
@@ -189,8 +245,14 @@ export default function PendingVerificationsScreen() {
       ) : visiblePending.length === 0 ? (
         <Text style={styles.body}>No pending visitors at this station.</Text>
       ) : (
-        visiblePending.map((registration) => (
-          <View key={registration.id} style={styles.itemCard}>
+        visiblePending.map((registration) => {
+          const redListFlag = findRedListFlag(registration, redList);
+          return (
+          <View
+            key={registration.id}
+            style={[styles.itemCard, redListFlag && styles.itemCardRedListed]}
+          >
+            {redListFlag ? <RedListBanner flag={redListFlag} /> : null}
             <Text style={styles.itemTitle}>{registration.fullName}</Text>
             <Text style={styles.itemText}>Purpose: {registration.purposeOfVisit}</Text>
             <Text style={styles.itemText}>Building: {registration.building}</Text>
@@ -256,7 +318,7 @@ export default function PendingVerificationsScreen() {
                   styles.approve,
                   processing?.id === registration.id && styles.actionDisabled
                 ]}
-                onPress={() => handleApprove(registration.id)}
+                onPress={() => handleApprove(registration.id, redListFlag)}
                 disabled={!!processing}
               >
                 <Text style={[styles.actionText, styles.approveText]}>
@@ -282,7 +344,8 @@ export default function PendingVerificationsScreen() {
               </Pressable>
             </View>
           </View>
-        ))
+          );
+        })
       )}
 
       <Modal
@@ -322,6 +385,32 @@ export default function PendingVerificationsScreen() {
         </KeyboardAvoidingView>
       </Modal>
     </DashboardScreen>
+  );
+}
+
+// An ID-number hit is a deterministic match on the document presented; a face
+// hit is an AWS Rekognition similarity score that can be wrong. The two are
+// worded differently on purpose — a guard acting on a face flag needs to know
+// it is a lead to verify against the photos, not a verdict.
+function RedListBanner({ flag }: { flag: RedListFlag }) {
+  return (
+    <View style={styles.redListBanner}>
+      <Text style={styles.redListTitle}>
+        {flag.kind === "id" ? "RED LIST — ID NUMBER MATCH" : "RED LIST — POSSIBLE FACE MATCH"}
+      </Text>
+      <Text style={styles.redListText}>
+        {flag.entry.fullName} · {flag.entry.idType} {flag.entry.idNumber}
+      </Text>
+      <Text style={styles.redListText}>Reason: {flag.entry.reason}</Text>
+      {flag.kind === "face" ? (
+        <Text style={styles.redListNote}>
+          Matched by facial comparison
+          {flag.similarity !== null ? ` at ${flag.similarity.toFixed(1)}% similarity` : ""}, not by
+          ID number. Compare the photos below before deciding.
+        </Text>
+      ) : null}
+      <Text style={styles.redListNote}>Listed by {flag.entry.addedByLabel}</Text>
+    </View>
   );
 }
 
@@ -365,6 +454,44 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: "600",
     color: NEU_DARK.textMuted
+  },
+  itemCardRedListed: {
+    borderColor: NEU_DARK.red
+  },
+  redListBanner: {
+    borderWidth: 1,
+    borderColor: NEU_DARK.red,
+    backgroundColor: NEU_DARK.redSoft,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    gap: 3
+  },
+  redListTitle: {
+    fontSize: 12,
+    fontWeight: "800",
+    letterSpacing: 0.6,
+    color: NEU_DARK.red
+  },
+  redListText: {
+    fontSize: 13,
+    color: NEU_DARK.white
+  },
+  redListNote: {
+    fontSize: 11,
+    lineHeight: 16,
+    color: NEU_DARK.textMuted
+  },
+  redListWarning: {
+    fontSize: 12,
+    lineHeight: 17,
+    color: NEU_DARK.amber,
+    borderWidth: 1,
+    borderColor: NEU_DARK.amber,
+    backgroundColor: NEU_DARK.amberSoft,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10
   },
   policyNote: {
     fontSize: 12,
