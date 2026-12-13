@@ -80,6 +80,16 @@ export default function GuardLoginScreen() {
       if (attempt?.status === "blocked") {
         throw new Error("This guard account is blocked by admin.");
       }
+      // guard_login_attempt returns 'network' when the source-IP gate is switched
+      // on and this device is outside the allowed ranges (see
+      // supabase/guard-login-network-gate-migration.sql). Handled explicitly
+      // because the fall-through below would otherwise tell a guard standing on
+      // campus with correct credentials that their password is wrong.
+      if (attempt?.status === "network") {
+        throw new Error(
+          "Guard sign-in is only allowed from the NEU network. Connect to campus Wi-Fi and try again, or contact your administrator."
+        );
+      }
       if (attempt?.status !== "ok") {
         throw new Error("Invalid guard username or password.");
       }
