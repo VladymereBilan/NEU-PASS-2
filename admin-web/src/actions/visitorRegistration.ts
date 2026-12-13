@@ -4,12 +4,12 @@ import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { writeAuditLog } from "@/lib/auditLog";
 import { normalizeIdNumberForMatching } from "@/lib/redListMatching";
+import { validateIdNumber } from "@/lib/idNumberFormats";
 import {
   ACCOMPANYING_MINORS_MAX,
   BUILDING_OPTIONS,
   EMAIL_PATTERN,
   FACE_VERIFICATION_READY_FOR_GUARD_REVIEW,
-  ID_NUMBER_PATTERN,
   ID_TYPE_OPTIONS,
   NAME_DIGIT_PATTERN,
   NAME_LETTER_PATTERN,
@@ -285,10 +285,17 @@ function validate(input: VisitorRegistrationInput): string | null {
     return "ID Type is missing or invalid.";
   }
 
-  const idNumber = input.idNumber.trim();
-  if (!idNumber || !ID_NUMBER_PATTERN.test(idNumber)) {
-    return "ID Number is missing or invalid.";
+  // Same per-ID-type format check the Details step runs, re-run here because
+  // that one is browser JS anyone can skip by calling this action directly.
+  // Shares one module with the client (lib/idNumberFormats.ts) so the two can
+  // never disagree about what a valid PhilHealth or passport number looks
+  // like. The DB has its own copy as a last line of defence — see
+  // supabase/id-number-format-migration.sql.
+  const idNumberCheck = validateIdNumber(idType, input.idNumber);
+  if (!idNumberCheck.ok) {
+    return idNumberCheck.message;
   }
+  const idNumber = input.idNumber.trim();
 
   const purpose = input.purposeOfVisit.trim();
   if (!purpose || !PURPOSE_VALUES.includes(purpose)) {

@@ -102,7 +102,9 @@ export function TextField({
   hint,
   placeholder,
   type = "text",
-  required
+  required,
+  inputMode,
+  maxLength
 }: {
   label: string;
   value: string;
@@ -112,6 +114,11 @@ export function TextField({
   placeholder?: string;
   type?: string;
   required?: boolean;
+  // inputMode (not type="number") is what brings up a numeric keypad on a
+  // phone without the spinner, scroll-to-change, and silent-rejection
+  // behaviour a number input has — and these are digit strings, not quantities.
+  inputMode?: "numeric" | "text";
+  maxLength?: number;
 }) {
   return (
     <label className="block">
@@ -121,7 +128,16 @@ export function TextField({
         value={value}
         onChange={(event) => onChange(event.target.value)}
         placeholder={placeholder}
-        className="w-full rounded-xl border border-emerald-500/20 bg-[#04150c]/70 px-4 py-3.5 text-white outline-none transition placeholder:text-gray-500 focus:border-emerald-400 focus:ring-4 focus:ring-emerald-500/20"
+        inputMode={inputMode}
+        maxLength={maxLength}
+        // An invalid value is shown in red the moment it is known, rather than
+        // only being announced in the message below the field.
+        aria-invalid={error ? true : undefined}
+        className={`w-full rounded-xl border bg-[#04150c]/70 px-4 py-3.5 text-white outline-none transition placeholder:text-gray-500 focus:ring-4 ${
+          error
+            ? "border-red-500/60 focus:border-red-400 focus:ring-red-500/20"
+            : "border-emerald-500/20 focus:border-emerald-400 focus:ring-emerald-500/20"
+        }`}
       />
       {error ? (
         <p className="mt-1.5 text-xs font-medium text-red-300">{error}</p>

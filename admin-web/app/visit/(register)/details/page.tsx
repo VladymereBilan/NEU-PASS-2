@@ -5,10 +5,10 @@ import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
 import { useRegistrationDraft } from "@/lib/registrationDraft";
 import { extractIdFields } from "@/lib/idFieldExtraction";
+import { getIdNumberFormat, repairOcrIdNumber, validateIdNumber } from "@/lib/idNumberFormats";
 import {
   ACCOMPANYING_MINORS_MAX,
   EMAIL_PATTERN,
-  ID_NUMBER_PATTERN,
   ID_TYPE_OPTIONS,
   isValidPhilippineMobile,
   NAME_DIGIT_PATTERN,
@@ -142,7 +142,13 @@ export default function VisitDetailsPage() {
           nextAutoFilled.idType = true;
         }
         if (extracted.idNumber && !prev.idNumber.trim()) {
-          next.idNumber = extracted.idNumber;
+          // Normalize/repair against whichever ID type we are about to end up
+          // with — the one just extracted if it filled the field, otherwise
+          // whatever the visitor had already chosen. Textract reads O for 0
+          // and S for 5 often enough that pre-filling the raw string would
+          // show a visitor an invalid number and ask them to fix a machine's
+          // mistake.
+          next.idNumber = repairOcrIdNumber(next.idType || prev.idType, extracted.idNumber);
           nextAutoFilled.idNumber = true;
         }
         return next;
@@ -193,10 +199,14 @@ export default function VisitDetailsPage() {
     if (form.idType === "Other" && !form.idDescription.trim()) {
       nextErrors.idDescription = "Please specify the type of ID.";
     }
-    if (!form.idNumber.trim()) {
-      nextErrors.idNumber = "ID Number is required.";
-    } else if (!ID_NUMBER_PATTERN.test(form.idNumber.trim())) {
-      nextErrors.idNumber = "ID Number must contain numbers and may also contain letters.";
+    // Validated against the selected ID type's real format (see
+    // lib/idNumberFormats.ts), not one catch-all regex for all 19 types.
+    const idNumberCheck = validateIdNumber(
+      form.idType === "Other" ? form.idDescription : form.idType,
+      form.idNumber
+    );
+    if (!idNumberCheck.ok) {
+      nextErrors.idNumber = idNumberCheck.message;
     }
     if (!form.purpose.trim()) nextErrors.purpose = "Purpose is required.";
     if (form.purpose === "Others" && !form.agenda.trim()) {
@@ -237,6 +247,34 @@ export default function VisitDetailsPage() {
     });
     router.push("/visit/face");
   };
+
+  // Changing the ID type changes which format applies, so a number that was
+  // valid a moment ago may not be any more (and vice versa). Re-checked
+  // immediately rather than waiting for Continue, so the visitor sees the
+  // mismatch while they are still looking at the type they just picked.
+  const changeIdType = (value: string, description = form.idDescription) => {
+    setForm((prev) => ({
+      ...prev,
+      idType: value,
+      idDescription: value === "Other" ? description : ""
+    }));
+    setAutoFilled((prev) => ({ ...prev, idType: false }));
+
+    setErrors((prev) => {
+      const next = { ...prev, idType: undefined, idDescription: undefined };
+      if (!form.idNumber.trim()) {
+        next.idNumber = undefined;
+        return next;
+      }
+      const check = validateIdNumber(value === "Other" ? description : value, form.idNumber);
+      next.idNumber = check.ok ? undefined : check.message;
+      return next;
+    });
+  };
+
+  const idNumberFormat = getIdNumberFormat(
+    form.idType === "Other" ? form.idDescription : form.idType
+  );
 
   const hintFor = (key: keyof AutoFilledFields) =>
     autoFilled[key] ? "Matched from your ID — please verify." : undefined;
@@ -300,10 +338,7 @@ export default function VisitDetailsPage() {
         <SelectField
           label="ID Type"
           value={form.idType}
-          onChange={(value) => {
-            updateField("idType", value);
-            if (value !== "Other") updateField("idDescription", "");
-          }}
+          onChange={(value) => changeIdType(value)}
           options={ID_TYPE_SELECT_OPTIONS}
           placeholder="Select ID type"
           error={errors.idType}
@@ -324,9 +359,11 @@ export default function VisitDetailsPage() {
           label="ID Number"
           value={form.idNumber}
           onChange={(value) => updateField("idNumber", value)}
-          placeholder="ID number"
+          placeholder={idNumberFormat?.placeholder ?? "ID number"}
+          inputMode={idNumberFormat?.inputMode}
+          maxLength={idNumberFormat?.maxLength}
           error={errors.idNumber}
-          hint={hintFor("idNumber")}
+          hint={errors.idNumber ? undefined : hintFor("idNumber") ?? idNumberFormat?.expectation}
           required
         />
         <SelectField

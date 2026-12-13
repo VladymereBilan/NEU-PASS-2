@@ -1,5 +1,7 @@
 // Best-effort field extraction from AWS Textract's raw OCR lines (see
-// extract-id-text edge function and app/visit/(register)/review/page.tsx).
+// extract-id-text edge function and app/visit/(register)/details/page.tsx,
+// which is where the extracted values are pre-filled — there is no separate
+// review step any more).
 // Textract's DetectDocumentText returns unstructured text lines in reading
 // order with no field labels — there's no structured "this is the name
 // field" data to work with (Textract's AnalyzeID isn't trained on
@@ -8,7 +10,10 @@
 // against a real Philippine driver's license capture, not a full corpus, so
 // accuracy varies by ID layout. That's why every extracted value is only
 // ever a pre-filled *suggestion* the visitor must confirm or correct on the
-// review step, never written directly to the submitted registration.
+// Details step, never written directly to the submitted registration. The
+// ID number in particular is additionally run through repairOcrIdNumber()
+// there (see lib/idNumberFormats.ts), which fixes digit/letter confusions
+// only at the positions the selected ID type's format expects them.
 import {
   ID_NUMBER_PATTERN,
   ID_TYPE_OPTIONS,
