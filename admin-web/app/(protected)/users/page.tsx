@@ -17,7 +17,7 @@ import {
   type GuardAccount
 } from "@/actions/accounts";
 import { ConfirmButton } from "@/components/ConfirmButton";
-import { ReasonConfirmButton } from "@/components/ReasonConfirmButton";
+import { ReasonPanel } from "@/components/ReasonConfirmButton";
 import { RedListSection } from "@/components/RedListSection";
 import { EyeIcon, EyeOffIcon, SearchIcon } from "@/components/icons";
 import { passwordPolicyError } from "@/lib/passwordPolicy";
@@ -502,6 +502,7 @@ function AccountRow({
   onResetPassword: (newPassword: string) => Promise<void>;
 }) {
   const [resetting, setResetting] = useState(false);
+  const [reasonOpen, setReasonOpen] = useState(false);
   const [newPassword, setNewPassword] = useState("");
   const [passwordRevealed, setPasswordRevealed] = useState(false);
   const [resetError, setResetError] = useState("");
@@ -567,29 +568,22 @@ function AccountRow({
           {onToggleStatus ? (
             // Blocking an account takes a working login away mid-shift, so the
             // confirmation step also collects the reason that goes on the audit
-            // row. The panel is w-full and the row is flex-wrap, so it opens
-            // onto its own line rather than squeezing the row.
-            <ReasonConfirmButton
-              label={status === "Active" ? "Block" : "Unblock"}
-              title={status === "Active" ? `Reason for blocking @${username}` : `Reason for unblocking @${username}`}
-              confirmLabel={status === "Active" ? "Confirm Block" : "Confirm Unblock"}
-              placeholder={
-                status === "Active"
-                  ? "e.g. Resigned; account no longer in use"
-                  : "e.g. Returned from leave; access restored"
-              }
-              onConfirm={onToggleStatus}
+            // row. Only the trigger lives in this cluster — the panel itself is
+            // rendered below the whole row (see reasonOpen further down), because
+            // a w-full panel inside this right-hand flex cluster grows the
+            // cluster's content width and squeezes the name beside it into a
+            // one-word-per-line column.
+            <button
+              type="button"
+              onClick={() => setReasonOpen(true)}
               className={`rounded-2xl px-3.5 py-2.5 text-sm font-semibold disabled:cursor-not-allowed disabled:opacity-60 ${
                 status === "Active"
                   ? "border border-emerald-500/20 bg-white/5 text-white hover:bg-white/10"
                   : "bg-emerald-500 text-[#04150c] hover:bg-emerald-400"
               }`}
-              confirmClassName={
-                status === "Active"
-                  ? "rounded-2xl bg-red-500 px-4 py-2.5 text-sm font-semibold text-white hover:bg-red-400 disabled:cursor-not-allowed disabled:opacity-60"
-                  : "rounded-2xl bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-[#04150c] hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-60"
-              }
-            />
+            >
+              {status === "Active" ? "Block" : "Unblock"}
+            </button>
           ) : isSelf ? (
             <span className="rounded-2xl border border-emerald-500/10 bg-white/5 px-3.5 py-2.5 text-sm font-medium text-gray-500">
               Can&apos;t block your own account
@@ -603,6 +597,33 @@ function AccountRow({
           </button>
         </div>
       </div>
+
+      {/* Spans the full width of the row, on its own line under the name and
+          the action cluster, so typing a reason never reflows the row above. */}
+      {reasonOpen && onToggleStatus ? (
+        <div className="mt-3 border-t border-emerald-500/15 pt-3">
+          <ReasonPanel
+            title={
+              status === "Active"
+                ? `Reason for blocking @${username}`
+                : `Reason for unblocking @${username}`
+            }
+            confirmLabel={status === "Active" ? "Confirm Block" : "Confirm Unblock"}
+            placeholder={
+              status === "Active"
+                ? "e.g. Resigned; account no longer in use"
+                : "e.g. Returned from leave; access restored"
+            }
+            onConfirm={onToggleStatus}
+            onCancel={() => setReasonOpen(false)}
+            confirmClassName={
+              status === "Active"
+                ? "rounded-2xl bg-red-500 px-4 py-2.5 text-sm font-semibold text-white hover:bg-red-400 disabled:cursor-not-allowed disabled:opacity-60"
+                : "rounded-2xl bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-[#04150c] hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-60"
+            }
+          />
+        </div>
+      ) : null}
 
       {resetting ? (
         <div className="mt-4 flex flex-col gap-2 border-t border-emerald-500/15 pt-4 sm:flex-row sm:items-center">

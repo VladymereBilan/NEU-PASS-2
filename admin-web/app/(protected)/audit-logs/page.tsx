@@ -45,11 +45,36 @@ function formatDetailValue(value: unknown): string {
   return JSON.stringify(value);
 }
 
-// "accountStatus" -> "Account Status", so before/after field names read as
-// labels without having to hand-maintain a translation table.
+// Words the generic splitter below would otherwise render wrong: acronyms it
+// would Title Case into "Id"/"Qr", and the joining words it would capitalise
+// mid-label ("Purpose Of Visit"). Everything else still needs no entry — this
+// is a correction table for two classes of word, not a translation table of
+// every key.
+const KEY_ACRONYMS: Record<string, string> = { id: "ID", qr: "QR" };
+// Deliberately short. "in"/"at"/"on"/"to" are NOT here: "timeIn" is a real
+// key, and lower-casing its second word would turn a correct "Time In" into
+// "Time in" to fix a label nothing uses.
+const KEY_LOWERCASE_WORDS = new Set(["of", "the", "and"]);
+
+// "accountStatus" -> "Account Status", "idType" -> "ID Type",
+// "purposeOfVisit" -> "Purpose of Visit", so before/after field names read as
+// labels. The first word is always capitalised, even when it is a joining
+// word, so a key like "ofRecord" can't start a label in lower case.
 function humanizeKey(key: string): string {
-  const spaced = key.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/[_-]+/g, " ");
-  return spaced.charAt(0).toUpperCase() + spaced.slice(1);
+  const words = key
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/[_-]+/g, " ")
+    .split(" ")
+    .filter(Boolean);
+
+  return words
+    .map((word, index) => {
+      const lower = word.toLowerCase();
+      if (KEY_ACRONYMS[lower]) return KEY_ACRONYMS[lower];
+      if (index > 0 && KEY_LOWERCASE_WORDS.has(lower)) return lower;
+      return word.charAt(0).toUpperCase() + word.slice(1);
+    })
+    .join(" ");
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {

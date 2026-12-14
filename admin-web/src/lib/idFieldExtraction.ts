@@ -110,6 +110,12 @@ const OTHER_FIELD_LABELS = [
 ];
 const ALL_FIELD_LABELS = [...NAME_LABELS, ...ADDRESS_LABELS, ...ID_NUMBER_LABELS, ...OTHER_FIELD_LABELS];
 
+// Words that are acronyms on a Philippine ID, not words — Title Case would
+// turn "NCR" into "Ncr", which reads as a typo in an address field a visitor
+// is being asked to confirm. Compared on the letters only, so a trailing
+// comma or period on the OCR'd word doesn't defeat the lookup.
+const PRESERVED_ACRONYMS = new Set(["NCR"]);
+
 // Philippine IDs are printed almost entirely in caps. Converting an
 // ALL-CAPS read to Title Case makes an auto-filled suggestion look like
 // something a visitor would actually type — mixed-case text (already
@@ -119,8 +125,28 @@ function toDisplayCase(value: string): string {
   return value
     .toLowerCase()
     .split(" ")
-    .map((word) => (word ? word[0].toUpperCase() + word.slice(1) : word))
+    .map((word) => {
+      if (!word) return word;
+      if (PRESERVED_ACRONYMS.has(word.replace(/[^a-z]/gi, "").toUpperCase())) {
+        return word.toUpperCase();
+      }
+      return word[0].toUpperCase() + word.slice(1);
+    })
     .join(" ");
+}
+
+// Textract reads the printed separators on an ID literally, so a line that
+// ends in a period ("COMMONWEALTH AVE.") collides with the comma this module
+// joins wrapped address lines with, producing "Commonwealth Ave.,". Dropping
+// the period keeps the one separator that belongs there. Also collapses the
+// double spaces that come from OCR'ing columnar text.
+function cleanAddressText(value: string): string {
+  return value
+    .replace(/\.\s*,/g, ",")
+    .replace(/\s{2,}/g, " ")
+    .replace(/\s+([,.])/g, "$1")
+    .replace(/[,.\s]+$/, "")
+    .trim();
 }
 
 // "BILAN, VLADYMERE SEPTIMO" (the common "Last Name, First Middle" order
@@ -305,7 +331,7 @@ export function extractIdFields(lines: string[]): ExtractedIdFields {
 
   const addressCandidate = findAddressValue(lines);
   if (addressCandidate) {
-    result.address = toDisplayCase(addressCandidate);
+    result.address = cleanAddressText(toDisplayCase(addressCandidate));
   }
 
   // MRZ scanning is passport-specific — its shape can coincidentally match a

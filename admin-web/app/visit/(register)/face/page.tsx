@@ -233,7 +233,7 @@ export default function VisitFaceCapturePage() {
     <VisitShell
       step={4}
       title="Capture Your Face"
-      subtitle="A guard will compare this photo with a live photo during checkout."
+      subtitle="This photo is matched automatically against the face on your ID."
     >
       <div className="space-y-4">
         <div className="flex h-48 items-center justify-center overflow-hidden rounded-2xl border border-dashed border-emerald-500/25 bg-white/5">

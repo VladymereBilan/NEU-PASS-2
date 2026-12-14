@@ -375,7 +375,13 @@ export async function submitVisitorRegistration(
     await writeAuditLog({
       action: "Registration blocked — visitor is on the red list",
       actorId: userData.user.id,
-      actorLabel: "visitor (web)",
+      // The same label the log_visitor_registration_change trigger writes for
+      // a visitor's own submission (see
+      // supabase/audit-trigger-enrichment-migration.sql) — one visitor must
+      // read identically in the Personnel column whichever writer produced
+      // the row, and a blocked attempt is still a visitor registering
+      // themselves.
+      actorLabel: "visitor (self-registered)",
       targetType: "visitor_red_list",
       targetId: redList.entryId,
       reason: redList.reason,
