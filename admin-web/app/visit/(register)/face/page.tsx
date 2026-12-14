@@ -245,6 +245,17 @@ export default function VisitFaceCapturePage() {
           )}
         </div>
 
+        {/* The point the panel asked to be made plain: one photo, taken once.
+            Said on the step where the photo is actually taken, because this is
+            where a visitor would otherwise brace for another one at the exit. */}
+        <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-4">
+          <p className="text-sm font-semibold text-emerald-300">You only do this once</p>
+          <p className="mt-1 text-sm leading-relaxed text-gray-400">
+            This photo is matched to the face on the ID you just photographed. You will not need
+            another photo at checkout — the guard checks you out by scanning your pass.
+          </p>
+        </div>
+
         {uploading ? <p className="text-sm text-gray-400">Uploading…</p> : null}
         {detectLoading ? <p className="text-sm text-gray-400">Checking your photo…</p> : null}
         {noFaceDetected ? (

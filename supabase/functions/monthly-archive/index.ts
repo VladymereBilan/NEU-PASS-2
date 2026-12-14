@@ -52,6 +52,13 @@ const CSV_COLUMNS = [
   "checkout_status",
   "qr_status",
   "face_verification_status",
+  // The registration-time selfie-vs-ID similarity. In the CSV because the
+  // archive run PURGES the rows it exports — a field missing from this list is
+  // permanently gone, not merely absent from the file.
+  "id_face_match_score",
+  // Retained for rows archived from before facial verification moved to
+  // registration. New checkouts write NULL here (no comparison runs at
+  // checkout any more), which the row mapper below renders as an empty cell.
   "face_checkout_verification_status",
   "time_in",
   "time_out",

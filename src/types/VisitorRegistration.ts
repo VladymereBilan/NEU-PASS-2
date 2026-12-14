@@ -41,6 +41,13 @@ export type VisitorRegistration = {
   consentAccepted: boolean;
   ocrReviewed: boolean;
   faceVerificationStatus: FaceVerificationStatusType;
+  // AWS Rekognition similarity (0-100) between the registration selfie and the
+  // face on the ID photo, written at registration by the compare-faces edge
+  // function. Null means no comparison produced a score — no face found on the
+  // ID, an AWS error, a rate limit, or a row predating this check. Read
+  // alongside faceVerificationStatus, never instead of it: 'Matched' is the
+  // verdict, this is only the number behind it.
+  idFaceMatchScore: number | null;
   faceImageUri: string;
   registrationStatus: RegistrationStatus;
   rejectionReason: string;

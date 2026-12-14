@@ -327,8 +327,8 @@ function renderBody(
       {/* Repeated here, not only on the consent screen: this is the screen a
           visitor actually has open while standing at the gate. */}
       <p className="mt-4 text-xs leading-relaxed text-gray-500">
-        Keep your ID with you — there is nothing to claim back at checkout. Your identity is
-        verified by facial verification.
+        Keep your ID with you — there is nothing to claim back at checkout. Your photo was already
+        matched to your ID when you registered, so checking out is just this pass being scanned.
       </p>
 
       <RefreshButton onClick={refresh} />

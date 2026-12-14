@@ -1,6 +1,26 @@
 // Supabase Edge Function — deploy with `supabase functions deploy compare-faces`.
 // AWS credentials are read only from Edge Function secrets and are never sent
-// to the Expo client.
+// to any client.
+//
+// Scope: the registration-time identity check — does the selfie the visitor
+// just took match the face printed on the ID document they just photographed?
+// Called from submitVisitorRegistration (admin-web) with the two Storage
+// paths, right before the registration row is inserted.
+//
+// A high-similarity result stores face_verification_status = 'Matched' on the
+// registration; anything else (low similarity, no detectable face on the ID,
+// an AWS error, a rate limit) stores 'Ready for Guard Review' together with
+// whatever score exists. It never rejects a registration — the guard still
+// compares both photos on the Pending card before approving, so a false
+// negative here costs a human look, not an entry.
+//
+// This function used to serve the guard's checkout-time comparison (a live
+// photo against the stored selfie). That step no longer exists: facial
+// verification happens once, here, and checkout is a QR scan plus the guard's
+// own look at the registered selfie. Nothing calls the old mode any more, so
+// its body is gone rather than left unreachable. Note the consequence for
+// deployment — an older guard APK still posting {visitorId, targetImageBase64}
+// gets a 400 from this version, so the redeploy and the new APK ship together.
 import {
   CompareFacesCommand,
   RekognitionClient
@@ -40,23 +60,17 @@ function errorResult(reason: string, threshold: number | null): ComparisonResult
   };
 }
 
-function decodeBase64(value: unknown): Uint8Array | null {
-  if (typeof value !== "string" || !value) return null;
-
-  const base64 = value.replace(/^data:[^;]+;base64,/, "").replace(/\s/g, "");
-  try {
-    const binary = atob(base64);
-    return Uint8Array.from(binary, (character) => character.charCodeAt(0));
-  } catch {
-    return null;
-  }
-}
-
+// Deliberately its own secret rather than the FACE_MATCH_THRESHOLD shared with
+// check-duplicate-face: these two thresholds answer different questions and
+// must be movable independently. 90 is the default because a selfie compared
+// against a small, often years-old portrait photographed through a laminate
+// scores lower than a live-to-live comparison, while this result only decides
+// whether a guard is told "matched" or "compare these yourself".
 function configuredThreshold(): number {
-  const raw = Deno.env.get("FACE_MATCH_THRESHOLD");
-  if (!raw || raw.trim() === "") return 80;
+  const raw = Deno.env.get("ID_FACE_MATCH_THRESHOLD");
+  if (!raw || raw.trim() === "") return 90;
   const configured = Number(raw);
-  return Number.isFinite(configured) ? configured : 80;
+  return Number.isFinite(configured) ? configured : 90;
 }
 
 function bestSimilarity(
@@ -113,30 +127,38 @@ Deno.serve(async (request) => {
 
   const { data: userData, error: userError } = await clients.caller.auth.getUser();
   if (userError || !userData.user) {
-    return response(errorResult("Authenticated guard is required.", threshold), 401);
+    return response(errorResult("An active session is required.", threshold), 401);
   }
 
-  const { data: profile, error: profileError } = await clients.admin
-    .from("profiles")
-    .select("account_type, account_status")
-    .eq("id", userData.user.id)
-    .maybeSingle();
-  if (
-    profileError ||
-    profile?.account_type !== "guard" ||
-    profile.account_status !== "Active"
-  ) {
-    return response(errorResult("An active guard account is required.", threshold), 403);
+  let body: { idImagePath?: unknown; faceImagePath?: unknown };
+  try {
+    body = await request.json();
+  } catch {
+    return response(errorResult("Invalid request body.", threshold), 400);
   }
 
-  // Much looser than the visitor-facing functions: reaching this point needs
-  // an active guard credential, so the abuse surface is small, and a busy
-  // shift legitimately runs one checkout comparison per departing visitor
-  // (plus retries on a bad capture). This ceiling exists to catch a runaway
-  // retry loop in the guard app, not a hostile caller.
+  const idImagePath = typeof body.idImagePath === "string" ? body.idImagePath : "";
+  const faceImagePath = typeof body.faceImagePath === "string" ? body.faceImagePath : "";
+  if (!idImagePath || !faceImagePath) {
+    return response(errorResult("idImagePath and faceImagePath are required.", threshold), 400);
+  }
+
+  // Same ownership scoping as detect-face/check-duplicate-face: both buckets
+  // use the "{auth.uid()}/{filename}" path convention (see
+  // admin-web/src/lib/visitorImageUpload.ts), so this also stops one visitor
+  // from comparing another visitor's photos through this function.
+  const ownPrefix = `${userData.user.id}/`;
+  if (!idImagePath.startsWith(ownPrefix) || !faceImagePath.startsWith(ownPrefix)) {
+    return response(errorResult("You may only compare your own photos.", threshold), 403);
+  }
+
+  // One CompareFaces call per invocation, and one invocation per registration
+  // submit (not per retake — the comparison runs server-side at submit). The
+  // subject ceiling leaves room for repeated submits after a validation
+  // failure; the global ceiling is the part that actually caps AWS spend.
   const limit = await consumeRateLimit(clients.admin, "compare-faces", userData.user.id, {
-    subject: 300,
-    global: 1200
+    subject: 10,
+    global: 500
   });
   if (!limit.allowed) {
     return new Response(
@@ -148,59 +170,41 @@ Deno.serve(async (request) => {
     );
   }
 
-  let body: { visitorId?: unknown; targetImageBase64?: unknown };
-  try {
-    body = await request.json();
-  } catch {
-    return response(errorResult("Invalid request body.", threshold), 400);
-  }
-
-  const visitorId = typeof body.visitorId === "string" ? body.visitorId : "";
-  const targetBytes = decodeBase64(body.targetImageBase64);
   const maxBytes = 5 * 1024 * 1024;
 
-  if (!visitorId || !targetBytes) {
-    return response(errorResult("Invalid face image.", threshold), 400);
-  }
-  if (targetBytes.length > maxBytes) {
-    return response(errorResult("Face image exceeds the 5 MB limit.", threshold), 400);
-  }
+  const [selfieDownload, idDownload] = await Promise.all([
+    clients.admin.storage.from("visitor-faces").download(faceImagePath),
+    clients.admin.storage.from("visitor-ids").download(idImagePath)
+  ]);
 
-  const { data: visit, error: visitError } = await clients.admin
-    .from("visitor_registrations")
-    .select("face_image_path, registration_status, checkout_status")
-    .eq("id", visitorId)
-    .maybeSingle();
-  if (
-    visitError ||
-    !visit ||
-    visit.registration_status !== "Active" ||
-    visit.checkout_status === "Completed" ||
-    !visit.face_image_path
-  ) {
-    return response(errorResult("The requested active visit has no valid reference face image.", threshold));
+  if (selfieDownload.error || !selfieDownload.data) {
+    return response(errorResult("The stored face photo could not be retrieved.", threshold));
   }
-
-  const { data: sourceFile, error: sourceError } = await clients.admin.storage
-    .from("visitor-faces")
-    .download(visit.face_image_path);
-  if (sourceError || !sourceFile) {
-    return response(errorResult("The stored Time-In face image could not be retrieved.", threshold));
+  if (idDownload.error || !idDownload.data) {
+    return response(errorResult("The stored ID photo could not be retrieved.", threshold));
   }
 
   try {
-    const sourceBytes = new Uint8Array(await sourceFile.arrayBuffer());
-    if (sourceBytes.length > maxBytes) {
-      return response(errorResult("Stored face image exceeds the 5 MB limit.", threshold), 400);
+    const selfieBytes = new Uint8Array(await selfieDownload.data.arrayBuffer());
+    const idBytes = new Uint8Array(await idDownload.data.arrayBuffer());
+    if (selfieBytes.length > maxBytes || idBytes.length > maxBytes) {
+      return response(errorResult("A photo exceeds the 5 MB limit.", threshold), 400);
     }
+
     const client = new RekognitionClient({
       region,
       credentials: { accessKeyId, secretAccessKey }
     });
+    // The selfie is the SOURCE and the ID photo is the TARGET, not the other
+    // way round: Rekognition requires the source image to hold exactly one
+    // face (it uses the largest) while the target may hold several, and an ID
+    // card commonly carries a second, smaller ghost portrait beside the main
+    // one. SimilarityThreshold 0 so the real score always comes back, and the
+    // decision against `threshold` is made here rather than by AWS filtering.
     const result = await client.send(
       new CompareFacesCommand({
-        SourceImage: { Bytes: sourceBytes },
-        TargetImage: { Bytes: targetBytes },
+        SourceImage: { Bytes: selfieBytes },
+        TargetImage: { Bytes: idBytes },
         SimilarityThreshold: 0
       })
     );
@@ -226,11 +230,13 @@ Deno.serve(async (request) => {
         threshold,
         matched: false,
         result: "UNMATCHED",
-        reason: "Faces were detected, but Rekognition returned no similarity match."
+        reason: "A face was found on the ID, but Rekognition returned no similarity score."
       });
     }
 
-    return response(errorResult("No detectable face was found in the supplied images.", threshold));
+    return response(
+      errorResult("No detectable face was found on the ID photo.", threshold)
+    );
   } catch (error) {
     const name = error instanceof Error ? error.name : "UnknownError";
     return response(errorResult(`AWS Rekognition comparison failed: ${name}.`, threshold));

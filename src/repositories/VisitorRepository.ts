@@ -21,6 +21,8 @@ function mapRow(row: any): VisitorRegistration {
     consentAccepted: !!row.consent_accepted,
     ocrReviewed: !!row.ocr_reviewed,
     faceVerificationStatus: row.face_verification_status,
+    idFaceMatchScore:
+      typeof row.id_face_match_score === "number" ? row.id_face_match_score : null,
     faceImageUri: row.face_image_path || "",
     registrationStatus: row.registration_status,
     rejectionReason: row.rejection_reason || "",
@@ -214,19 +216,19 @@ export async function requestCheckout(id: string) {
   return mapRow(unwrap(data, error));
 }
 
-// Records why a guard completed a checkout without a successful face
-// comparison. A separate SECURITY DEFINER RPC rather than a parameter on
-// complete_checkout, and the only way the guard app can reach audit_logs at
-// all — that table has no client-facing insert policy on purpose. See
-// supabase/checkout-override-audit-migration.sql.
-export async function logCheckoutOverride(id: string, reason: string) {
-  const { error } = await supabase.rpc("log_checkout_override", {
-    p_id: id,
-    p_reason: reason
-  });
-  if (error) throw new Error(error.message);
-}
+// There is no logCheckoutOverride wrapper any more. It existed for the
+// "Complete Without Face Verification" escalation, which was the way out of a
+// failed checkout-time face comparison — and there is no checkout-time face
+// comparison to fail now that verification happens once, at registration. The
+// log_checkout_override RPC itself is kept for the rows it already wrote, with
+// its EXECUTE grant revoked (see
+// supabase/registration-face-match-migration.sql).
 
+// `verificationStatus` is "" for every checkout completed since facial
+// verification moved to registration, which maps to a NULL p_face_status: no
+// automated comparison runs at checkout, so recording 'Matched' would assert a
+// check that never happened. The parameter stays because the column and its
+// enum stay, for rows written before the change.
 export async function completeCheckout(
   id: string,
   verificationStatus: FaceCheckoutVerificationStatus

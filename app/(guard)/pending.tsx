@@ -264,7 +264,6 @@ Approving will admit them. Reject instead unless you have been instructed otherw
             <Text style={styles.itemText}>
               Created: {new Date(registration.createdAt).toLocaleString()}
             </Text>
-            <Text style={styles.itemText}>Face Status: {registration.faceVerificationStatus}</Text>
             <Text style={styles.itemText}>Status: Pending</Text>
 
             <View style={styles.imageRow}>
@@ -300,15 +299,22 @@ Approving will admit them. Reject instead unless you have been instructed otherw
               </View>
             </View>
 
+            {/* The registration-time result for the two photos directly above:
+                the selfie was compared against the face on the ID by AWS
+                Rekognition when the visitor submitted. Stated next to the
+                photos so the guard reads the verdict and the evidence
+                together. Never a decision — approval is still the guard's. */}
+            <FaceMatchBadge registration={registration} />
+
             {/* Visitors keep their own ID. Compare the two photos above to
-                confirm identity and approve — there is nothing to collect
-                from the visitor and nothing to hand back at checkout, where
-                facial verification confirms the person leaving is the person
-                who entered. */}
+                confirm identity and approve — there is nothing to collect from
+                the visitor, and nothing to hand back at checkout, where the
+                guard checks the same photo against the person in front of
+                them. */}
             <Text style={styles.policyNote}>
               Do not collect the visitor&apos;s ID — they keep it. Compare the ID and face photos
-              above to confirm identity; facial verification at checkout confirms the person
-              leaving is the person who entered.
+              above to confirm identity. Facial verification happens here, at registration, not at
+              checkout — so this is the check.
             </Text>
 
             <View style={styles.actionRow}>
@@ -385,6 +391,30 @@ Approving will admit them. Reject instead unless you have been instructed otherw
         </KeyboardAvoidingView>
       </Modal>
     </DashboardScreen>
+  );
+}
+
+// The registration-time selfie-vs-ID comparison, as the guard sees it.
+//
+// Two states, because there are only two the guard can act on: Rekognition
+// scored the two faces at or above its threshold ('Matched'), or it did not
+// and a person has to look. A score is shown whenever one exists — "Low match
+// — 62%" tells a guard more than "not verified" — but its absence is not a
+// worse result than a low score, just a comparison that produced no number
+// (no face found on the ID, an AWS error, a rate limit).
+function FaceMatchBadge({ registration }: { registration: VisitorRegistration }) {
+  const score = registration.idFaceMatchScore;
+  const scoreText = typeof score === "number" ? `${Math.round(score)}%` : null;
+  const matched = registration.faceVerificationStatus === "Matched";
+
+  return (
+    <View style={matched ? styles.faceMatchOk : styles.faceMatchReview}>
+      <Text style={matched ? styles.faceMatchOkText : styles.faceMatchReviewText}>
+        {matched
+          ? `Face matches ID${scoreText ? ` — ${scoreText}` : ""}`
+          : `${scoreText ? `Low match — ${scoreText} — c` : "Not verified — c"}ompare photos`}
+      </Text>
+    </View>
   );
 }
 
@@ -492,6 +522,32 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     paddingHorizontal: 12,
     paddingVertical: 10
+  },
+  faceMatchOk: {
+    borderWidth: 1,
+    borderColor: NEU_DARK.emeraldStrong,
+    backgroundColor: NEU_DARK.emeraldSoft,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10
+  },
+  faceMatchOkText: {
+    fontSize: 13,
+    fontWeight: "700",
+    color: NEU_DARK.emerald
+  },
+  faceMatchReview: {
+    borderWidth: 1,
+    borderColor: NEU_DARK.amber,
+    backgroundColor: NEU_DARK.amberSoft,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10
+  },
+  faceMatchReviewText: {
+    fontSize: 13,
+    fontWeight: "700",
+    color: NEU_DARK.amber
   },
   policyNote: {
     fontSize: 12,

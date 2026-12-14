@@ -11,7 +11,7 @@ plus item 4 as documentation.
 | 4 | Superadmin functions (documentation) | `Item 4: document roles and permissions…` |
 | 5 | Audit Logs: Actor → Personnel | `Item 5: label audit log entries 'Personnel'…` |
 | 6 | Audit Logs: expandable details with reason | `Item 6: audit log reason + details…` |
-| 7 | Remove Matched / Not Matched at checkout | `Item 7: remove the Matched / Not Matched selector…` |
+| 7 | Remove Matched / Not Matched at checkout (**superseded** — facial verification moved to registration, 14 Dec) | `Item 7: remove the Matched / Not Matched selector…`, then `Move facial verification from checkout to registration` |
 | 8 | ID number format per ID type | `Item 8: validate the ID number against the selected ID type's real format` |
 
 ---
@@ -43,6 +43,29 @@ Three further migrations were applied after these, in this order:
 | 7 | `supabase/guard-login-network-gate-migration.sql` | the item 1 follow-up, shipped **off** |
 | 8 | `supabase/reject-visitor-status-guard-migration.sql` | a blocked guard could still reject registrations |
 | 9 | `supabase/superadmin-enum-value-migration.sql` + `supabase/superadmin-role-migration.sql` | item 4's proposed split, now implemented |
+
+### Applied 14 December 2026 — facial verification moved to registration
+
+| # | Migration / step | Verified by |
+|---|---|---|
+| 10 | `supabase/registration-face-match-migration.sql` | `id_face_match_score` present (numeric, nullable) with its 0–100 check constraint; `log_checkout_override`'s ACL now `{postgres, service_role}` — `authenticated` dropped |
+| 11 | `supabase functions deploy compare-faces` | ACTIVE v9; live POST with an anon key returns our own `401 {"reason":"An active session is required.","threshold":90}` (so the `_shared/rateLimit.ts` import resolved, the AWS secrets are present, and the new 90 default is live), GET returns `405` |
+| 12 | `supabase functions deploy monthly-archive` | redeployed only to add `id_face_match_score` to `CSV_COLUMNS` — see the warning below |
+
+> **⚠ The `compare-faces` redeploy and the new guard APK must ship together.**
+> The deployed function no longer accepts the checkout-time body
+> (`{visitorId, targetImageBase64}`); it takes `{idImagePath, faceImagePath}`.
+> An **older APK still in someone's hands will get a 400 from "Verify Face" at
+> checkout** — it cannot fall back, because the old mode's body is gone. The
+> new APK has no Verify Face button at all, so build and distribute it before
+> relying on checkout in the field. Nothing else regresses: approval, the QR
+> scan, and `complete_checkout` are untouched.
+
+> **Why `monthly-archive` was redeployed too.** The archive run **purges** the
+> rows it exports. A column missing from `CSV_COLUMNS` is not merely absent
+> from the CSV — it is permanently gone at the next run. `id_face_match_score`
+> was added there for that reason, which changes the archive CSV's column
+> count by one from the next run onward.
 
 ---
 
@@ -137,6 +160,9 @@ require leaving an ID, and visitors arrive expecting to:
 - **Guard pending card**: a note telling the guard not to collect the ID, and
   that checkout verification confirms the person leaving.
 
+(All three were reworded on 14 December, when facial verification moved to
+registration — see the update at the end of this item.)
+
 **Files:** `admin-web/app/visit/(register)/page.tsx`,
 `admin-web/app/visit/status/page.tsx`, `app/(guard)/pending.tsx`.
 **Migrations:** none. No schema, status, or stored-field change, so **existing
@@ -147,6 +173,26 @@ below the consent box. Register, have a guard approve, then open `/visit/status`
 → the line under the QR code. In the guard app's Pending tab, each card shows
 the guard-facing note above Approve/Reject. Open an old completed visit in
 admin-web → Visitors page renders as before.
+
+### Update, 14 December 2026 — what now replaces the surrendered card
+
+All three of those notices said identity was assured by facial verification
+**at checkout**. That is no longer where it happens (see the new item below),
+so all three were rewritten, and a fourth was added:
+
+- **Consent screen**: "You photograph it here so we can read your details and
+  match them to your photo — your identity is verified when you register, not
+  when you leave."
+- **Face step** (new): a "You only do this once" panel — the photo is matched
+  to the face on the ID just photographed, and no second photo is needed at
+  checkout.
+- **Visitor pass screen**: "Your photo was already matched to your ID when you
+  registered, so checking out is just this pass being scanned."
+- **Guard pending card**: "Facial verification happens here, at registration,
+  not at checkout — so this is the check."
+
+The substance of item 2 is unchanged: the ID is still never collected. What
+changed is *which* automated check stands in for the card, and when it runs.
 
 ---
 
@@ -454,6 +500,144 @@ the scan/manual-lookup paths, `completeHovered`, the dead
 7. **Camera-denied path:** deny camera permission, tap Verify Face → you are
    told verification cannot run and the override becomes available. (Without
    this, a broken camera would trap visitors on campus permanently.)
+
+### Superseded, 14 December 2026 — facial verification moved to registration
+
+Everything above describes a checkout that no longer exists. The panel's later
+finding was that **checkout takes too long for a departing visitor**, and the
+longest step in it was photographing someone the system had already
+photographed. So the comparison moved to the entrance, and the exit became a
+scan.
+
+**What happens at registration now.** When a visitor submits, the selfie they
+just captured is compared against the face printed on the ID photo captured one
+step earlier — AWS Rekognition `CompareFaces`, through the rewritten
+`compare-faces` edge function, called from `submitVisitorRegistration`. At or
+above the threshold the row stores `face_verification_status = 'Matched'`; a
+low score, no detectable face on the ID, an AWS error, or a rate limit all
+store `'Ready for Guard Review'`. The similarity is stored either way, in the
+new `id_face_match_score` column. **A registration is never rejected for this
+result** — it fails open to guard review, like every other face check in the
+flow.
+
+**The threshold is 90, not 99 and not 80.** AWS recommends 99% where a facial
+comparison is the automated and *final* decision. This one is neither: a guard
+still compares both photos on the Pending card and approval remains theirs, so
+99 would mark nearly every laminated, years-old ID portrait photographed
+through glare as "low match" and make the field meaningless. 90 sits
+deliberately above the 80 general-purpose default used by the duplicate check —
+where a false positive *blocks* a legitimate visitor, so the bar belongs at
+Rekognition's "same person" floor — and leaves headroom for the degraded
+quality of a photo-of-a-photo, while staying high enough that a guard should
+not discount a "matched" badge. Overridable per deployment through the
+`ID_FACE_MATCH_THRESHOLD` Edge Function secret.
+
+**The guard's Pending card** now states the result next to the two photos it
+already showed: *Face matches ID — 97%* in emerald, or *Low match — 62% —
+compare photos* / *Not verified — compare photos* in amber. The raw
+"Face Status: Ready for Guard Review" line is gone; it said less in more words.
+
+**The guard's Checkout screen** is scan → look → one button. The spotlight card
+shows the visitor's name, pass number, and **the registered selfie large on
+screen** (320 pt tall, sized to be compared at arm's length), above the
+question "Does this photo match the person in front of you?" and a small badge
+reading *Face matched ID at registration — 97%* or *Verified by guard at
+approval*. Then one **Complete Checkout** button. The audit row is unchanged —
+it comes from the trigger on `visitor_registrations`, which `complete_checkout`
+still fires.
+
+**Submit did not get slower.** The ID-vs-selfie comparison is the fourth
+AWS-backed check `submitVisitorRegistration` runs, and run sequentially the
+four cost the sum of four round trips. They are independent of one another, so
+they now run under one `Promise.allSettled` — `allSettled` rather than `all`
+because each helper already returns its own fail-open default, and `all` would
+turn an unforeseen throw in any one of them into a failed submit. Measured
+against the live functions with a real photo in both buckets, three rounds:
+
+| | median |
+|---|---|
+| four checks sequentially | **2,703 ms** |
+| four checks concurrently | **814 ms** |
+| the three checks that existed before, sequentially | ~1,576 ms |
+
+So adding facial verification to the submit path cost **−762 ms**: the submit
+is now faster than it was *before* the new check existed. Caveats, stated
+because the number will be quoted — measured from one developer machine with a
+756 KB photo containing no face, so Rekognition decoded and ran but the
+comparison returned early, and `check-duplicate-face` had one open registration
+to fan out against where a busy day gives it more. Both make the real gap
+wider, not narrower.
+
+**Kept, not dropped** — the decisions behind the schema:
+
+- **`face_checkout_verification_status` and its enum stay.** Rows written
+  before this change carry real checkout-time verdicts, and
+  `log_visitor_registration_change` reads the column. **New checkouts write
+  NULL**: no automated comparison runs at checkout, so recording `Matched`
+  would assert a check that never happened. Nothing in the schema needed
+  changing for that — `complete_checkout` already accepts a NULL
+  `p_face_status`, and the audit trigger's `case` already falls through to
+  *"Checkout completed by the guard on duty."* for a NULL, which is now exactly
+  what occurred. `'Not Matched'` and `'Manual Review'` join `'Matched'` as
+  values that are read but never written.
+- **`log_checkout_override` stays, with its EXECUTE grant revoked.** The audit
+  rows it already wrote remain readable, and dropping/recreating a
+  `SECURITY DEFINER` function is more risk than leaving one in place — but an
+  unused `SECURITY DEFINER` RPC that any guard session can still invoke is a
+  way to write an audit row describing an event that can no longer occur, so
+  `authenticated` was revoked. Re-granting is one statement if this design is
+  ever reversed.
+- **Admin-web needed no null-handling changes.** Every surface was checked: the
+  Visitors page and its CSV export do not select the column at all, the
+  Dashboard and Reports only aggregate counts, and the monthly archive CSV maps
+  a null to an empty cell (`?? ""`) — an empty field, never the string "null",
+  with the column count driven by one shared array so nothing can shift.
+
+**Removed:** `src/services/FaceMatchService.ts` (whole file), the live
+`CameraView` for faces and its permission handling, `openLiveCapture`,
+`captureLivePhoto`, `renderFaceMatchControls`, the override modal and its
+reason input, the `attemptState` / `matchScores` / `matchReasons` /
+`liveCaptureFor` / `matchingFor` / `liveCameraReady` state, and the
+`logCheckoutOverride` wrappers in `VisitorRepository.ts` and
+`PrototypeRegistrationStore.ts`. `expo-camera` stays — the QR scanner still
+needs it.
+
+**Files:** `supabase/functions/compare-faces/index.ts` (rewritten),
+`supabase/functions/monthly-archive/index.ts`,
+`supabase/registration-face-match-migration.sql` (new),
+`admin-web/src/actions/visitorRegistration.ts`,
+`admin-web/src/lib/visitorRegistrationConstants.ts`,
+`admin-web/app/visit/(register)/page.tsx`,
+`admin-web/app/visit/(register)/face/page.tsx`,
+`admin-web/app/visit/status/page.tsx`, `app/(guard)/checkout.tsx`,
+`app/(guard)/pending.tsx`, `src/types/VisitorRegistration.ts`,
+`src/repositories/VisitorRepository.ts`,
+`src/services/PrototypeRegistrationStore.ts`, `CLAUDE.md`.
+
+**How to test.**
+
+1. Apply `supabase/registration-face-match-migration.sql`, redeploy
+   `compare-faces`, and build the guard APK — the APK is not optional, see the
+   warning in the deployment-order section.
+2. Register at `/visit` using your own ID. On the face step the panel says you
+   only do this once. Submit.
+3. Guard app → Pending. The card reads **Face matches ID — NN%** under the two
+   photos. Approve.
+4. **Low-match path:** register again using an ID that is not yours (a
+   colleague's, with permission). The card reads **Low match — NN% — compare
+   photos** in amber and still approves normally — confirm nothing was
+   auto-rejected.
+5. **Fail-open path:** photograph an ID with no readable portrait (a plain
+   card). The card reads **Not verified — compare photos** with no score, and
+   is still approvable.
+6. Guard app → Checkout. Scan the pass: name, pass number, and a large selfie,
+   then one **Complete Checkout** button. No camera opens, and there is no
+   Verify Face, Retry, or Complete Without Face Verification anywhere.
+7. Admin console → Audit Logs → the checkout rows read *"Checkout completed by
+   the guard on duty."*, and **Face Checkout Verification** shows `-`.
+8. Confirm `select id_face_match_score, face_verification_status from
+   visitor_registrations order by created_at desc limit 5` matches what the
+   Pending cards showed.
 
 ---
 
@@ -809,10 +993,15 @@ leave an orphaned login.
    prefix in the existing `visitor-faces` bucket, because `monthly-archive`
    deletes the storage objects of the rows it purges — a reference to the
    original path would dangle after the first archive run.
-7. **`Not Matched` is never written any more.** If you need it for reporting
-   continuity, say so.
-8. **The checkout escalation exists at all.** Without it a camera fault or an
-   AWS outage traps visitors as permanently `Active`.
+7. ~~**`Not Matched` is never written any more.**~~ Superseded 14 Dec: *no*
+   checkout face status is written any more — new checkouts store NULL, since
+   no comparison runs at checkout. All three enum values are now read-only
+   history. If you need any of them for reporting continuity, say so.
+8. ~~**The checkout escalation exists at all.**~~ Superseded 14 Dec: there is
+   no checkout-time comparison left to fail, so the escalation was removed and
+   `log_checkout_override`'s EXECUTE grant revoked. The concern it answered —
+   a visitor trapped as permanently `Active` by a camera or AWS fault — cannot
+   arise now, because completing a checkout no longer depends on either.
 9. **`/privacy` stays public in every allowlist scope** (Play Store needs it).
 10. **The visitor flow stays public in `admin` scope** — the whole point of
     having a scope switch.
@@ -823,7 +1012,12 @@ leave an orphaned login.
     item 5 answer).
 13. **`writeAuditLog()` never throws**, so an audit write failure is silent to
     the user and visible only in server logs.
-14. **The ID normalization rule now exists in three places** — a generated
+14. **The borrowed-pass gap is accepted, not closed.** With no biometric
+    sample taken at the exit, a pass handed to someone else is caught only by
+    the guard comparing the on-screen photo. Mitigated by same-day expiry and
+    the retained record, not eliminated — stated as a limitation in the
+    paper-ready text rather than papered over.
+15. **The ID normalization rule now exists in three places** — a generated
     column, and one helper per npm project (the two share no code). Each
     carries a comment saying so. If they drift, a red-listed visitor silently
     stops matching. Same hazard for the TS/SQL ID-format pair.
@@ -877,12 +1071,12 @@ leave an orphaned login.
 > requirement: visitors retain custody of their identification throughout the
 > visit. The identification document is photographed at registration so that
 > its printed fields can be extracted by optical character recognition and
-> verified by the visitor, and so that the guard can compare the document
-> against the visitor's captured facial image at approval; it is never
-> collected. Automated facial verification at checkout, performed against the
-> facial image captured at registration, replaces physical custody of the card
-> as the mechanism assuring that the individual exiting is the individual who
-> entered.
+> verified by the visitor, and so that the document can be compared against the
+> visitor's captured facial image; it is never collected. Automated facial
+> verification at registration — the visitor's facial image compared against the
+> portrait printed on that document — together with a pass that expires the same
+> day, replaces physical custody of the card as the mechanism assuring that the
+> individual exiting is the individual who entered.
 >
 > This change also removes a data-protection exposure and an operational
 > liability inherent in the previous process — the accumulation of unsecured
@@ -892,6 +1086,68 @@ leave an orphaned login.
 > Because the policy change inverts a long-standing expectation, the system
 > states it explicitly at three points in the workflow: on the privacy consent
 > screen, on the issued visitor pass, and on the guard's approval screen.
+
+## Facial verification at registration
+
+> NEU PASS performs facial verification once, at registration, rather than at
+> checkout. When a visitor submits the registration form, the facial image they
+> have just captured is compared against the portrait printed on the
+> identification document photographed one step earlier, using the AWS
+> Rekognition CompareFaces operation invoked from a server-side function; the
+> resulting similarity score is stored on the registration record. A score at or
+> above the configured threshold records the registration as facially verified;
+> a score below it, an absence of any detectable face on the identification
+> document, a service error, or an exhausted request quota all record the
+> registration as awaiting guard review, carrying whatever score was obtained.
+> No outcome rejects a registration. The comparison is advisory in the same
+> sense as the red list's facial matching: the guard on duty is shown both
+> photographs and the stated result at the point of approval, and the decision
+> to admit remains theirs.
+>
+> The threshold is set at 90 rather than at the 99 the vendor recommends for
+> identity verification, and the researchers state the reasoning because the
+> figure invites challenge. The vendor's recommendation addresses comparisons
+> that are automated and final. This comparison is neither: it precedes a human
+> approval decision in which both photographs are displayed, and its only
+> consequence is which of two advisories the guard reads. A threshold of 99
+> applied to a small, frequently years-old portrait photographed through a
+> laminated surface under gate lighting would classify the great majority of
+> legitimate registrations as unverified, rendering the indicator
+> uninformative. The threshold is nevertheless set above the 80 used for
+> duplicate-registration detection, where a false positive prevents a
+> legitimate visitor from registering at all and the bar therefore belongs at
+> the vendor's general-purpose "same person" floor. The value is configurable
+> per deployment without redeployment of application code.
+>
+> Checkout accordingly consists of scanning the visitor pass — or locating the
+> visitor by name or pass number where a device cannot read the code — and
+> confirming the departure against the facial image captured at registration,
+> which the guard application displays at a size intended for comparison at
+> arm's length. The preceding design captured a second facial image at the exit
+> and compared it against the first; this was removed because it lengthened the
+> interaction at the gate, which is where visitors queue, in order to repeat a
+> comparison already performed at the entrance, where the visitor is in any case
+> stationary and completing a form.
+>
+> The researchers state the residual limitation plainly. Because no biometric
+> sample is captured at the exit, the system cannot by itself detect a visitor
+> pass presented by someone other than the person to whom it was issued — a pass
+> transferred to a second individual, whether to obscure a departure or to
+> permit a re-entry. Three properties constrain the exposure rather than
+> eliminate it. First, the guard is shown the registered facial image at
+> checkout and is instructed to compare it against the person presenting the
+> pass, so the check is relocated to human judgement rather than withdrawn.
+> Second, every pass expires at a fixed hour on the day it is issued — 5:00 PM
+> or 6:00 PM depending on the purpose of the visit — so a transferred pass has a
+> lifetime of hours rather than days, and an expired pass is both marked as such
+> on the guard's screen and refused by the scanner. Third, the registration
+> record retains the facial image, the identification document image, the
+> similarity score, and a complete audit trail of every status transition, so a
+> transfer that succeeds at the moment of exit remains reconstructible
+> afterwards. An exit-side biometric check would close this gap directly, and
+> the researchers regard its omission as a deliberate trade of a residual and
+> auditable identification risk against a measurable reduction in queueing at a
+> single-lane pedestrian gate, rather than as an oversight.
 
 ## Red list
 

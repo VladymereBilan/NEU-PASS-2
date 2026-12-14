@@ -7,7 +7,6 @@ import {
   getCompletedVisitorsPage as getCompletedVisitorsPageRepo,
   getPendingVisitors as getPendingVisitorsRepo,
   getVisitorById,
-  logCheckoutOverride as logCheckoutOverrideRepo,
   rejectVisitor,
   type CompletedVisitorsCursor,
 } from "../repositories/VisitorRepository";
@@ -44,8 +43,4 @@ export async function completeCheckout(
   verificationStatus: FaceCheckoutVerificationStatus
 ) {
   return completeCheckoutRepo(visitorId, verificationStatus);
-}
-
-export async function logCheckoutOverride(visitorId: string, reason: string) {
-  return logCheckoutOverrideRepo(visitorId, reason);
 }

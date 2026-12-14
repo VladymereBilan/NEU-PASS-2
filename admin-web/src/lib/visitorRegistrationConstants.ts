@@ -84,9 +84,16 @@ export function normalizePhilippineMobile(value: string): string {
   return stripped;
 }
 
-// Face matching is still manual/prototype (see FaceVerificationService.ts) —
-// a guard visually compares the ID/face photos rather than any automated
-// match. This is the status every web submission gets, same as mobile did.
+// The two face_verification_status values a web submission can be stored
+// with, mirroring src/services/FaceVerificationService.ts's enum.
+//
+// 'Matched' is written when the compare-faces edge function scores the
+// registration selfie against the face on the ID photo at or above its
+// threshold. 'Ready for Guard Review' covers everything else — a low score, no
+// detectable face on the ID, an AWS error, a rate limit — and means exactly
+// what it says: the guard compares the two photos on the Pending card and
+// decides. Neither value ever rejects a registration on its own.
+export const FACE_VERIFICATION_MATCHED = "Matched";
 export const FACE_VERIFICATION_READY_FOR_GUARD_REVIEW = "Ready for Guard Review";
 
 // Mirrors src/services/QRService.ts exactly. The guard app's checkout

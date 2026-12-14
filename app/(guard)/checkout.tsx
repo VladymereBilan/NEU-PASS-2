@@ -1,11 +1,9 @@
 import { useCallback, useMemo, useRef, useState } from "react";
 import {
-  ActivityIndicator,
   Alert,
   Image,
   KeyboardAvoidingView,
   Platform,
-  Modal,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -20,42 +18,42 @@ import { useFocusEffect } from "expo-router";
 import {
   completeCheckout,
   getActiveVisitors,
-  getVisitorPassByVisitorId,
-  logCheckoutOverride
+  getVisitorPassByVisitorId
 } from "../../src/services/PrototypeRegistrationStore";
 import { getExpirationStatus, isOverdue } from "../../src/services/ExpirationService";
 import { getVisitorImageSignedUrls } from "../../src/lib/imageUpload";
-import { compareFaces } from "../../src/services/FaceMatchService";
 import { parseQRValue } from "../../src/services/QRService";
 import { AppBackground } from "../../src/components/AppBackground";
 import BackButton from "../../src/components/BackButton";
 import { StationFilterBar } from "../../src/components/dashboard/StationFilterBar";
 import { useStationFilter } from "../../src/hooks/useStationFilter";
 import { NEU_DARK } from "../../src/theme/brand";
-import type {
-  FaceCheckoutVerificationStatus,
-  VisitorRegistration
-} from "../../src/types/VisitorRegistration";
+import type { VisitorRegistration } from "../../src/types/VisitorRegistration";
 
 type ScannerState = "idle" | "camera";
 
+// Why there is no face capture on this screen any more.
+//
+// Facial verification happens once, at registration: the visitor's selfie is
+// compared against the face printed on their ID photo before the registration
+// is even inserted (see the compare-faces edge function), and the result is on
+// the guard's Pending card at approval time. Photographing the same person a
+// second time at the exit was the longest step in a checkout and verified
+// nothing that had not already been verified — which is the revision the panel
+// asked for.
+//
+// What a checkout is now: scan the pass (or find the visitor by name/pass
+// number), look at the selfie this screen shows large, and complete it. The
+// guard's own eyes are the check at the exit; the automated comparison was
+// already done at the entrance. The audit row is unchanged — it comes from the
+// trigger on visitor_registrations, which complete_checkout still fires.
+//
+// Gone with it: the live CameraView for faces, FaceMatchService, the
+// Retry/Complete-Without-Face-Verification escalation, and the override reason
+// dialog. CameraView survives here for the QR scanner only.
 export default function CheckoutVerificationScreen() {
   const [activeVisitors, setActiveVisitors] = useState<VisitorRegistration[]>([]);
   const [faceUrls, setFaceUrls] = useState<Record<string, string | null>>({});
-  // Why there is no "selected status" state any more: the Matched /
-  // Not Matched / Manual Review buttons are gone. A checkout is completed
-  // either automatically by a high-confidence Rekognition match, or by the
-  // explicit, reason-carrying override below. A guard no longer records a
-  // face-match verdict by hand.
-  //
-  // attemptState tracks, per visitor, whether face verification has been
-  // tried and how it ended. The override is only offered once an attempt has
-  // actually failed, so the normal path stays "verify the face", not "skip".
-  const [attemptState, setAttemptState] = useState<
-    Record<string, "unmatched" | "error">
-  >({});
-  const [overrideFor, setOverrideFor] = useState<string | null>(null);
-  const [overrideReason, setOverrideReason] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [scannerState, setScannerState] = useState<ScannerState>("idle");
@@ -66,18 +64,11 @@ export default function CheckoutVerificationScreen() {
   );
   const [scannerBusy, setScannerBusy] = useState(false);
   const [manualQuery, setManualQuery] = useState("");
-  const [liveCaptureFor, setLiveCaptureFor] = useState<string | null>(null);
-  const [liveCameraReady, setLiveCameraReady] = useState(false);
-  const [matchingFor, setMatchingFor] = useState<string | null>(null);
   const [completingId, setCompletingId] = useState<string | null>(null);
-  const [matchScores, setMatchScores] = useState<Record<string, number | null>>({});
-  const [matchReasons, setMatchReasons] = useState<Record<string, string | undefined>>({});
   const [refreshHovered, setRefreshHovered] = useState(false);
   const [scanHovered, setScanHovered] = useState(false);
-  const [captureHovered, setCaptureHovered] = useState(false);
   const [secondaryHovered, setSecondaryHovered] = useState(false);
   const { station, setStation } = useStationFilter();
-  const liveCameraRef = useRef<any>(null);
   // onBarcodeScanned fires on consecutive camera frames before a state
   // update re-renders, so a state-only busy flag lets the same QR through
   // two or three times (stacked duplicate alerts). A ref flips synchronously.
@@ -143,9 +134,8 @@ export default function CheckoutVerificationScreen() {
     const base = station === "All" ? byQuery : byQuery.filter((visitor) => visitor.building === station);
 
     // A scanned/looked-up visitor gets its own spotlight card below — drop it
-    // from this list so its face-match controls (live camera, match state)
-    // aren't rendered twice for the same id at once, which previously caused
-    // two simultaneous CameraViews fighting over one shared camera ref.
+    // from this list so the same visitor doesn't appear twice with two
+    // Complete Checkout buttons.
     const withoutScanned = scannedVisitor
       ? base.filter((visitor) => visitor.id !== scannedVisitor.id)
       : base;
@@ -161,26 +151,19 @@ export default function CheckoutVerificationScreen() {
     });
   }, [manualQuery, activeVisitors, scannedVisitor, station]);
 
-  // `status` is always explicit now — "Matched" from an automatic
-  // high-confidence comparison, or "Manual Review" from the documented
-  // override. "Not Matched" is never written any more: a non-match does not
-  // complete a checkout at all, it sends the guard back to retry or to
-  // escalate. The enum value stays in the schema for rows written before this
-  // change.
-  const handleComplete = async (
-    id: string,
-    status: FaceCheckoutVerificationStatus,
-    completionMessage = "Checkout completed.",
-    overrideReasonText?: string
-  ) => {
+  // No face status is passed any more. "" maps to a NULL p_face_status in the
+  // complete_checkout RPC: no automated comparison runs at checkout, so
+  // recording 'Matched' would assert a check that never happened. The column
+  // and its enum stay for rows written before this change.
+  const handleComplete = async (visitor: VisitorRegistration) => {
     if (completingId) return;
+    const id = visitor.id;
+
     try {
       setCompletingId(id);
-      await completeCheckout(id, status);
+      await completeCheckout(id, "");
     } catch (err) {
-      const reason = err instanceof Error && err.message ? `
-
-${err.message}` : "";
+      const reason = err instanceof Error && err.message ? `\n\n${err.message}` : "";
       Alert.alert(`Unable to complete checkout.${reason}`);
       // The visitor may have been checked out by another guard in the
       // meantime — reload so a stale card doesn't linger, and drop the
@@ -190,7 +173,7 @@ ${err.message}` : "";
         setActiveVisitors(latest);
         void loadFaceUrls(latest);
         setScannedVisitor((current) =>
-          current && !latest.some((visitor) => visitor.id === current.id) ? null : current
+          current && !latest.some((item) => item.id === current.id) ? null : current
         );
       } catch {
         // Best effort; the guard can pull Refresh.
@@ -200,163 +183,13 @@ ${err.message}` : "";
     }
 
     // The checkout itself already succeeded server-side at this point — a
-    // failure here is just a stale-list refresh, not a failed checkout, so
-    // it must not surface as "Unable to complete checkout."
-
-    // Record the typed justification for an override. Best effort and
-    // deliberately after the fact: the checkout has already happened, so
-    // failing here must not tell the guard it did not. The checkout event
-    // itself is logged regardless by the log_visitor_registration_change
-    // trigger; only the reason would be missing.
-    if (overrideReasonText) {
-      try {
-        await logCheckoutOverride(id, overrideReasonText);
-      } catch {
-        setError(
-          "Checkout completed, but the override reason could not be saved to the audit log."
-        );
-      }
-    }
-
+    // failure below is just a stale-list refresh, not a failed checkout, so it
+    // must not surface as "Unable to complete checkout."
     setScannedVisitor(null);
     setScanMessage("");
-    Alert.alert(completionMessage);
+    Alert.alert(`Checkout completed — ${visitor.fullName} (${visitor.visitorPassNumber}).`);
     await refresh().catch(() => setError("Checkout completed, but the list failed to refresh."));
     setCompletingId(null);
-  };
-
-  const openLiveCapture = async (id: string) => {
-    // Keep one comparison in flight at a time so the guard cannot start
-    // multiple expensive image uploads from the same checkout screen.
-    if (matchingFor) {
-      Alert.alert("Please wait for the current face comparison to finish.");
-      return;
-    }
-    // Also block opening a second visitor's camera while one is already
-    // open — otherwise tapping another row silently swaps whose camera is
-    // showing, with no message, risking confusion about who is being
-    // photographed.
-    if (liveCaptureFor && liveCaptureFor !== id) {
-      Alert.alert("Please finish or cancel the current live photo capture first.");
-      return;
-    }
-    const result = permission?.granted ? permission : await requestPermission();
-    if (!result?.granted) {
-      // Counts as a failed attempt: without a camera the guard can never
-      // reach a match, so the override has to become available or the visitor
-      // could never be checked out at all.
-      setAttemptState((prev) => ({ ...prev, [id]: "error" }));
-      Alert.alert(
-        "Camera unavailable",
-        "Camera permission was denied, so face verification cannot run. You can complete this checkout without face verification, giving a reason."
-      );
-      return;
-    }
-    // Clear any prior comparison result for this visitor — otherwise, if the
-    // new capture's compareFaces call fails before setMatchScores/setMatchReasons
-    // run, the old result stays on screen looking like it's still current.
-    setMatchScores((prev) => {
-      const next = { ...prev };
-      delete next[id];
-      return next;
-    });
-    setMatchReasons((prev) => {
-      const next = { ...prev };
-      delete next[id];
-      return next;
-    });
-    setAttemptState((prev) => {
-      const next = { ...prev };
-      delete next[id];
-      return next;
-    });
-    setLiveCameraReady(false);
-    setLiveCaptureFor(id);
-  };
-
-  const captureLivePhoto = async (id: string) => {
-    if (!liveCameraRef.current || !liveCameraReady) return;
-
-    try {
-      const photo = await liveCameraRef.current.takePictureAsync({
-        quality: 0.7
-      });
-      setLiveCaptureFor(null);
-      if (!photo?.uri) {
-        Alert.alert("No photo was captured. Please tap \"Verify Face\" and try again.");
-        return;
-      }
-
-      // Set the lock as soon as we have a photo so a second comparison cannot
-      // start while this request is preparing the live image.
-      setMatchingFor(id);
-
-      const result = await compareFaces(id, photo.uri);
-      setMatchScores((prev) => ({ ...prev, [id]: result.score }));
-      setMatchReasons((prev) => ({ ...prev, [id]: result.reason }));
-
-      if (result.autoComplete) {
-        const similarityPercent = Math.round(result.score as number);
-        await handleComplete(
-          id,
-          "Matched",
-          `Face verified (${similarityPercent}% similarity) — checkout completed.`
-        );
-        return;
-      }
-
-      // Not a match, or a technical failure. Either way the guard is offered
-      // a retry first and the reasoned override second — never a button that
-      // silently records "Not Matched" and completes anyway.
-      setAttemptState((prev) => ({
-        ...prev,
-        [id]: result.result === "ERROR" ? "error" : "unmatched"
-      }));
-    } catch {
-      setAttemptState((prev) => ({ ...prev, [id]: "error" }));
-      Alert.alert(
-        "Face verification failed",
-        "The comparison could not be completed. You can retry, or complete this checkout without face verification and give a reason."
-      );
-    } finally {
-      setMatchingFor(null);
-    }
-  };
-
-  const openOverrideDialog = (id: string) => {
-    if (completingId) return;
-    setOverrideReason("");
-    setOverrideFor(id);
-  };
-
-  const closeOverrideDialog = () => {
-    if (completingId) return;
-    setOverrideFor(null);
-    setOverrideReason("");
-  };
-
-  const handleOverrideComplete = async () => {
-    if (!overrideFor || completingId) return;
-    const reason = overrideReason.trim();
-    if (!reason) {
-      Alert.alert(
-        "Reason required",
-        "Enter why this checkout is being completed without face verification."
-      );
-      return;
-    }
-
-    const id = overrideFor;
-    setOverrideFor(null);
-    setOverrideReason("");
-    // Recorded as "Manual Review", not "Not Matched": nothing here establishes
-    // that the faces failed to match, only that verification did not complete.
-    await handleComplete(
-      id,
-      "Manual Review",
-      "Checkout completed without face verification. The reason has been logged.",
-      reason
-    );
   };
 
   const openScanner = async () => {
@@ -418,10 +251,10 @@ ${err.message}` : "";
       void loadFaceUrls([visitor]);
 
       if (expirationStatus === "Expired") {
-        setScanMessage("This QR is expired. Verify this visitor's face before checkout.");
+        setScanMessage("This QR is expired. Check the photo against the person in front of you.");
         Alert.alert(
           "Expired pass",
-          "This visitor's pass has expired. Verify their face before completing checkout."
+          "This visitor's pass has expired. Compare the photo on screen with the person in front of you before completing checkout."
         );
       } else {
         setScanMessage("QR scanned successfully.");
@@ -452,124 +285,25 @@ ${err.message}` : "";
     }
 
     setScannedVisitor(found);
+    void loadFaceUrls([found]);
     setScanMessage("Manual visitor lookup loaded.");
   };
 
-  const renderFaceMatchControls = (id: string) => {
-    if (liveCaptureFor === id) {
-      return (
-        <View style={styles.cameraShell}>
-          <CameraView
-            key={id}
-            ref={liveCameraRef}
-            style={styles.camera}
-            facing="front"
-            onCameraReady={() => setLiveCameraReady(true)}
-            onMountError={(error) => {
-              setLiveCameraReady(false);
-              setLiveCaptureFor(null);
-              Alert.alert(`Unable to start camera: ${error.message}`);
-            }}
-          />
-          <Pressable
-            style={({ pressed }) => [
-              styles.scanButton,
-              (pressed || captureHovered) && styles.scanButtonActive,
-              !liveCameraReady && styles.scanButtonDisabled
-            ]}
-            onPress={() => void captureLivePhoto(id)}
-            onHoverIn={() => setCaptureHovered(true)}
-            onHoverOut={() => setCaptureHovered(false)}
-            disabled={!liveCameraReady}
-          >
-            <Text style={[styles.scanButtonText, captureHovered && styles.scanButtonTextActive]}>
-              {liveCameraReady ? "Capture" : "Starting Camera..."}
-            </Text>
-          </Pressable>
-          <Pressable
-            style={({ pressed }) => [
-              styles.secondaryButton,
-              (pressed || secondaryHovered) && styles.secondaryButtonActive
-            ]}
-            onPress={() => setLiveCaptureFor(null)}
-            onHoverIn={() => setSecondaryHovered(true)}
-            onHoverOut={() => setSecondaryHovered(false)}
-          >
-            <Text style={[styles.secondaryText, (secondaryHovered || false) && styles.secondaryTextActive]}>Cancel</Text>
-          </Pressable>
-        </View>
-      );
-    }
-
-    if (matchingFor === id) {
-      return (
-        <View style={styles.matchingRow}>
-          <ActivityIndicator />
-          <Text style={styles.matchingText}>Comparing faces...</Text>
-        </View>
-      );
-    }
-
-    const attempt = attemptState[id];
-
-    return (
-      <View style={styles.matchSection}>
-        {attempt ? (
-          <View style={styles.matchFailedBox}>
-            <Text style={styles.matchFailedTitle}>
-              {attempt === "unmatched" ? "Face did not match" : "Face verification unavailable"}
-            </Text>
-            <Text style={styles.matchFailedText}>
-              {attempt === "unmatched"
-                ? `The live photo did not match this visitor's registered photo${
-                    typeof matchScores[id] === "number"
-                      ? ` (${Number(matchScores[id]).toFixed(1)}% similarity)`
-                      : ""
-                  }. Check that you photographed the right person and retry.`
-                : `The comparison could not be completed${
-                    matchReasons[id] ? `: ${matchReasons[id]}` : "."
-                  } This is a technical problem, not a failed match.`}
-            </Text>
-            {attempt === "unmatched" ? (
-              <Text style={styles.matchFailedNote}>
-                If this is not the visitor the pass belongs to, do not complete the checkout —
-                escalate to your supervisor.
-              </Text>
-            ) : null}
-          </View>
-        ) : null}
-
-        {/* Retry is always the primary action, and is offered before the
-            override below — the override exists so a visitor is never trapped
-            on campus by a camera or an AWS outage, not as a quicker path. */}
-        <Pressable
-          style={({ pressed }) => [
-            styles.secondaryButton,
-            (pressed || secondaryHovered) && styles.secondaryButtonActive
-          ]}
-          onPress={() => void openLiveCapture(id)}
-          onHoverIn={() => setSecondaryHovered(true)}
-          onHoverOut={() => setSecondaryHovered(false)}
-        >
-          <Text style={[styles.secondaryText, (secondaryHovered || false) && styles.secondaryTextActive]}>
-            {attempt ? "Retry Face Verification" : "Verify Face"}
-          </Text>
-        </Pressable>
-
-        {attempt ? (
-          <Pressable
-            style={({ pressed }) => [styles.overrideButton, pressed && styles.overrideButtonActive]}
-            disabled={!!completingId}
-            onPress={() => openOverrideDialog(id)}
-          >
-            <Text style={styles.overrideText}>
-              {completingId === id ? "Completing..." : "Complete Without Face Verification"}
-            </Text>
-          </Pressable>
-        ) : null}
-      </View>
-    );
-  };
+  const renderCompleteButton = (visitor: VisitorRegistration) => (
+    <Pressable
+      style={({ pressed }) => [
+        styles.completeButton,
+        pressed && styles.completeButtonActive,
+        !!completingId && styles.completeButtonDisabled
+      ]}
+      disabled={!!completingId}
+      onPress={() => void handleComplete(visitor)}
+    >
+      <Text style={styles.completeButtonText}>
+        {completingId === visitor.id ? "Completing..." : "Complete Checkout"}
+      </Text>
+    </Pressable>
+  );
 
   return (
     <AppBackground>
@@ -667,6 +401,10 @@ ${err.message}` : "";
             </Pressable>
           </View>
 
+          {/* The spotlight card: whoever was just scanned or looked up. Name,
+              pass number and the registered selfie are deliberately the three
+              biggest things on it — this photo, against the person standing
+              there, is the identity check at the exit. */}
           {scannedVisitor ? (
             <View
               style={[
@@ -687,10 +425,28 @@ ${err.message}` : "";
                   Past pass expiration and not checked out — please follow up.
                 </Text>
               ) : null}
-              <Text style={styles.itemTitle}>{scannedVisitor.fullName}</Text>
-              <Text style={styles.itemText}>
-                Purpose: {scannedVisitor.purposeOfVisit}
+
+              <Text style={styles.spotlightName}>{scannedVisitor.fullName}</Text>
+              <Text style={styles.spotlightPass}>{scannedVisitor.visitorPassNumber}</Text>
+
+              {faceUrls[scannedVisitor.id] ? (
+                <Image
+                  source={{ uri: faceUrls[scannedVisitor.id]! }}
+                  style={styles.spotlightPhoto}
+                  resizeMode="cover"
+                />
+              ) : (
+                <View style={[styles.spotlightPhoto, styles.spotlightPhotoEmpty]}>
+                  <Text style={styles.itemText}>Photo unavailable — tap Refresh</Text>
+                </View>
+              )}
+
+              <Text style={styles.spotlightPrompt}>
+                Does this photo match the person in front of you?
               </Text>
+              <RegistrationCheckBadge visitor={scannedVisitor} />
+
+              <Text style={styles.itemText}>Purpose: {scannedVisitor.purposeOfVisit}</Text>
               <Text style={styles.itemText}>Building: {scannedVisitor.building}</Text>
               {scannedVisitor.accompanyingMinors > 0 ? (
                 <Text style={styles.itemText}>
@@ -698,19 +454,14 @@ ${err.message}` : "";
                 </Text>
               ) : null}
               <Text style={styles.itemText}>
-                Visitor Pass: {scannedVisitor.visitorPassNumber}
-              </Text>
-              <Text style={styles.itemText}>
                 Time In: {formatDate(scannedVisitor.timeIn)}
               </Text>
               <Text style={styles.itemText}>
                 Expiration: {formatDate(scannedVisitor.expirationTime)}
               </Text>
               <Text style={styles.itemText}>QR Status: {scannedVisitor.qrStatus}</Text>
-              {faceUrls[scannedVisitor.id] ? (
-                <Image source={{ uri: faceUrls[scannedVisitor.id]! }} style={styles.thumbnail} />
-              ) : null}
-              {renderFaceMatchControls(scannedVisitor.id)}
+
+              {renderCompleteButton(scannedVisitor)}
             </View>
           ) : null}
 
@@ -765,7 +516,7 @@ ${err.message}` : "";
                       <Image source={{ uri: faceUrls[visitor.id]! }} style={styles.thumbnail} />
                     ) : null}
 
-                    {renderFaceMatchControls(visitor.id)}
+                    {renderCompleteButton(visitor)}
                   </View>
                   );
                 })
@@ -776,57 +527,29 @@ ${err.message}` : "";
         </View>
       </ScrollView>
       </KeyboardAvoidingView>
-
-      {/* The only way to complete a checkout other than an automatic face
-          match. It exists so a camera fault or an AWS outage can never trap a
-          visitor on campus as permanently "Active" — not as a faster path, so
-          it is gated behind a failed attempt and a written reason that lands
-          in the audit log. */}
-      <Modal
-        visible={!!overrideFor}
-        transparent
-        animationType="fade"
-        onRequestClose={closeOverrideDialog}
-      >
-        <KeyboardAvoidingView
-          style={styles.modalBackdrop}
-          behavior={Platform.OS === "ios" ? "padding" : undefined}
-        >
-          <View style={styles.modalCard}>
-            <Text style={styles.modalTitle}>Complete without face verification</Text>
-            <Text style={styles.modalBody}>
-              Face verification did not succeed for this visitor. Enter why you are completing
-              their checkout anyway — this is recorded in the audit log against your account.
-            </Text>
-            <TextInput
-              value={overrideReason}
-              onChangeText={setOverrideReason}
-              placeholder="e.g. Camera fault; identity confirmed against ID photo by SO Reyes"
-              placeholderTextColor={NEU_DARK.textMuted}
-              multiline
-              maxLength={500}
-              autoFocus
-              style={styles.reasonInput}
-            />
-            <View style={styles.modalActions}>
-              <Pressable style={styles.cancelButton} onPress={closeOverrideDialog}>
-                <Text style={styles.cancelText}>Cancel</Text>
-              </Pressable>
-              <Pressable
-                style={styles.confirmOverrideButton}
-                disabled={!!completingId}
-                onPress={() => void handleOverrideComplete()}
-              >
-                <Text style={styles.confirmOverrideText}>
-                  {completingId ? "Completing..." : "Complete Checkout"}
-                </Text>
-              </Pressable>
-            </View>
-          </View>
-        </KeyboardAvoidingView>
-      </Modal>
       </SafeAreaView>
     </AppBackground>
+  );
+}
+
+// What the automated comparison concluded when this visitor registered, so the
+// guard knows whether the photo they are looking at was machine-matched to the
+// ID or passed on a human's judgement at approval. Not a gate on anything —
+// both states complete a checkout the same way.
+function RegistrationCheckBadge({ visitor }: { visitor: VisitorRegistration }) {
+  const matched = visitor.faceVerificationStatus === "Matched";
+  const score = visitor.idFaceMatchScore;
+
+  return (
+    <View style={matched ? styles.checkBadgeOk : styles.checkBadgeNeutral}>
+      <Text style={matched ? styles.checkBadgeOkText : styles.checkBadgeNeutralText}>
+        {matched && typeof score === "number"
+          ? `Face matched ID at registration — ${Math.round(score)}%`
+          : matched
+            ? "Face matched ID at registration"
+            : "Verified by guard at approval"}
+      </Text>
+    </View>
   );
 }
 
@@ -903,9 +626,6 @@ const styles = StyleSheet.create({
   scanButtonActive: {
     backgroundColor: "#0C8A62"
   },
-  scanButtonDisabled: {
-    opacity: 0.6
-  },
   scanButtonText: {
     color: "#04150C",
     fontSize: 15,
@@ -969,10 +689,6 @@ const styles = StyleSheet.create({
     backgroundColor: NEU_DARK.inputBg,
     color: NEU_DARK.white
   },
-  searchInput: {
-    fontSize: 14,
-    color: NEU_DARK.textMuted
-  },
   listGap: {
     gap: 12
   },
@@ -1017,6 +733,36 @@ const styles = StyleSheet.create({
     gap: 6,
     backgroundColor: NEU_DARK.emeraldSoft
   },
+  spotlightName: {
+    fontSize: 22,
+    fontWeight: "800",
+    color: NEU_DARK.white
+  },
+  spotlightPass: {
+    fontSize: 18,
+    fontWeight: "700",
+    color: NEU_DARK.emerald,
+    letterSpacing: 1
+  },
+  // Large on purpose: at the exit this photo is the identity check, so it is
+  // sized to be compared at arm's length rather than squinted at.
+  spotlightPhoto: {
+    width: "100%",
+    height: 320,
+    borderRadius: 12,
+    backgroundColor: "rgba(255,255,255,0.08)",
+    marginTop: 6,
+    marginBottom: 2
+  },
+  spotlightPhotoEmpty: {
+    alignItems: "center",
+    justifyContent: "center"
+  },
+  spotlightPrompt: {
+    fontSize: 15,
+    fontWeight: "700",
+    color: NEU_DARK.white
+  },
   itemTitle: {
     fontSize: 16,
     fontWeight: "700",
@@ -1033,129 +779,48 @@ const styles = StyleSheet.create({
     backgroundColor: "rgba(255,255,255,0.08)",
     marginTop: 4
   },
-  matchSection: {
-    gap: 8,
-    marginTop: 4
-  },
-  matchingRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    marginTop: 4
-  },
-  matchingText: {
-    fontSize: 13,
-    color: NEU_DARK.textMuted
-  },
-  matchFailedBox: {
+  checkBadgeOk: {
     borderWidth: 1,
-    borderColor: NEU_DARK.amber,
-    backgroundColor: NEU_DARK.amberSoft,
+    borderColor: NEU_DARK.emeraldStrong,
+    backgroundColor: NEU_DARK.emeraldSoft,
     borderRadius: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    gap: 4
+    paddingHorizontal: 10,
+    paddingVertical: 8
   },
-  matchFailedTitle: {
-    fontSize: 13,
-    fontWeight: "700",
-    color: NEU_DARK.amber
-  },
-  matchFailedText: {
+  checkBadgeOkText: {
     fontSize: 12,
-    lineHeight: 17,
-    color: NEU_DARK.white
-  },
-  matchFailedNote: {
-    fontSize: 11,
-    lineHeight: 16,
-    color: NEU_DARK.textMuted
-  },
-  // Muted and outlined rather than a filled primary button: completing a
-  // checkout without verification is the exception, and should not look like
-  // the obvious thing to tap.
-  overrideButton: {
-    borderWidth: 1,
-    borderColor: NEU_DARK.amber,
-    borderRadius: 12,
-    paddingVertical: 10,
-    alignItems: "center",
-    backgroundColor: "transparent"
-  },
-  overrideButtonActive: {
-    backgroundColor: NEU_DARK.amberSoft
-  },
-  overrideText: {
-    fontSize: 13,
     fontWeight: "700",
-    color: NEU_DARK.amber
+    color: NEU_DARK.emerald
   },
-  modalBackdrop: {
-    flex: 1,
-    backgroundColor: "rgba(3, 15, 9, 0.75)",
-    alignItems: "center",
-    justifyContent: "center",
-    paddingHorizontal: 24
-  },
-  modalCard: {
-    width: "100%",
-    maxWidth: 420,
-    borderWidth: 1,
-    borderColor: NEU_DARK.cardBorder,
-    borderRadius: 16,
-    padding: 20,
-    gap: 12,
-    backgroundColor: "#0A1F14"
-  },
-  modalTitle: {
-    fontSize: 16,
-    fontWeight: "800",
-    color: NEU_DARK.white
-  },
-  modalBody: {
-    fontSize: 13,
-    lineHeight: 18,
-    color: NEU_DARK.textMuted
-  },
-  reasonInput: {
-    minHeight: 84,
+  checkBadgeNeutral: {
     borderWidth: 1,
     borderColor: NEU_DARK.border,
-    borderRadius: 12,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    textAlignVertical: "top",
-    backgroundColor: NEU_DARK.inputBg,
-    color: NEU_DARK.white,
-    fontSize: 13
+    backgroundColor: "rgba(255,255,255,0.05)",
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 8
   },
-  modalActions: {
-    flexDirection: "row",
-    gap: 12
+  checkBadgeNeutralText: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: NEU_DARK.textMuted
   },
-  cancelButton: {
-    flex: 1,
-    paddingVertical: 11,
+  completeButton: {
+    marginTop: 8,
+    paddingVertical: 14,
     borderRadius: 12,
-    borderWidth: 1,
-    borderColor: NEU_DARK.border,
+    backgroundColor: NEU_DARK.emeraldStrong,
     alignItems: "center"
   },
-  cancelText: {
-    fontSize: 13,
-    fontWeight: "700",
-    color: NEU_DARK.white
+  completeButtonActive: {
+    backgroundColor: "#0C8A62"
   },
-  confirmOverrideButton: {
-    flex: 1,
-    paddingVertical: 11,
-    borderRadius: 12,
-    backgroundColor: NEU_DARK.amberStrong,
-    alignItems: "center"
+  completeButtonDisabled: {
+    opacity: 0.6
   },
-  confirmOverrideText: {
-    fontSize: 13,
-    fontWeight: "700",
-    color: "#04150C"
+  completeButtonText: {
+    color: "#04150C",
+    fontSize: 15,
+    fontWeight: "800"
   }
 });

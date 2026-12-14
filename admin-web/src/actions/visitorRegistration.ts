@@ -9,6 +9,7 @@ import {
   ACCOMPANYING_MINORS_MAX,
   BUILDING_OPTIONS,
   EMAIL_PATTERN,
+  FACE_VERIFICATION_MATCHED,
   FACE_VERIFICATION_READY_FOR_GUARD_REVIEW,
   ID_TYPE_OPTIONS,
   NAME_DIGIT_PATTERN,
@@ -182,6 +183,43 @@ async function findRedListEntry(
 // Skipped entirely when no active entry has a face photo, so a university with
 // an empty red list pays nothing for this — no Edge Function invocation, no
 // Rekognition call. Fails open, like checkFacePresent/checkDuplicateFace.
+// The registration-time identity check, and the reason the guard no longer
+// photographs anyone at checkout: the selfie just captured is compared against
+// the face printed on the ID photo captured one step earlier (AWS Rekognition
+// CompareFaces, via the compare-faces edge function).
+//
+// Runs here rather than in the browser for the same reason every other check
+// in this file does — the result is what a guard acts on, and client JS can be
+// made to say anything. The visitor is never shown it and is never rejected
+// for it: a score at or above the function's threshold stores 'Matched', and
+// everything else — a low score, no detectable face on the ID, an AWS error, a
+// rate limit — stores 'Ready for Guard Review' with whatever score exists, so
+// a guard compares the two photos themselves. Fails open, like the face checks
+// above.
+async function compareIdFace(
+  supabase: Awaited<ReturnType<typeof createClient>>,
+  idImagePath: string,
+  faceImagePath: string
+): Promise<{ matched: boolean; score: number | null }> {
+  const unverified = { matched: false, score: null };
+
+  try {
+    const { data, error } = await supabase.functions.invoke<{
+      success: boolean;
+      similarity: number | null;
+      matched: boolean;
+    }>("compare-faces", { body: { idImagePath, faceImagePath } });
+
+    if (error || !data?.success) return unverified;
+    return {
+      matched: data.matched === true,
+      score: typeof data.similarity === "number" ? data.similarity : null
+    };
+  } catch {
+    return unverified;
+  }
+}
+
 async function checkRedListFace(
   supabase: Awaited<ReturnType<typeof createClient>>,
   faceImagePath: string
@@ -399,20 +437,54 @@ export async function submitVisitorRegistration(
     };
   }
 
-  const facePresence = await checkFacePresent(supabase, input.faceImagePath);
+  // The four AWS-backed checks are independent of each other — none reads the
+  // others' result — so they run concurrently. Sequentially they cost the sum
+  // of four Rekognition round trips on every submit, which is what made adding
+  // the ID-vs-selfie comparison a visible wait at the gate; concurrently the
+  // submit costs the slowest one.
+  //
+  // allSettled, not all: each helper already swallows its own errors and
+  // returns its fail-open default, but Promise.all would turn an unforeseen
+  // throw in any one of them into a failed submit. A rejected settlement here
+  // falls back to that same default, so the fail-open behaviour of each check
+  // is preserved exactly.
+  //
+  // One consequence accepted deliberately: a selfie with no face in it now
+  // also pays for the duplicate, red-list, and ID-match comparisons, where
+  // before the face-presence check short-circuited them. The global rate-limit
+  // ceilings cap that, and it only happens on a submit that was going to be
+  // rejected anyway.
+  const [facePresenceOutcome, duplicateOutcome, redListFaceOutcome, idFaceOutcome] =
+    await Promise.allSettled([
+      checkFacePresent(supabase, input.faceImagePath),
+      checkDuplicateFace(supabase, input.faceImagePath),
+      checkRedListFace(supabase, input.faceImagePath),
+      compareIdFace(supabase, input.idImagePath, input.faceImagePath)
+    ]);
+
+  const facePresence =
+    facePresenceOutcome.status === "fulfilled" ? facePresenceOutcome.value : { present: true };
+  const duplicateCheck =
+    duplicateOutcome.status === "fulfilled" ? duplicateOutcome.value : { duplicate: false };
+  const redListFace =
+    redListFaceOutcome.status === "fulfilled"
+      ? redListFaceOutcome.value
+      : { score: null, entryId: null };
+  const idFaceMatch =
+    idFaceOutcome.status === "fulfilled" ? idFaceOutcome.value : { matched: false, score: null };
+
+  // Evaluated in the same order as when these ran sequentially, so which
+  // message a visitor sees when more than one check objects is unchanged.
   if (!facePresence.present) {
     return { error: "We couldn't detect a face in your face photo. Please go back and retake it." };
   }
 
-  const duplicateCheck = await checkDuplicateFace(supabase, input.faceImagePath);
   if (duplicateCheck.duplicate) {
     return {
       error:
         "A registration matching your face photo is already active or pending. Please wait for it to be checked out, or check its status if it's yours."
     };
   }
-
-  const redListFace = await checkRedListFace(supabase, input.faceImagePath);
 
   const { error: insertError } = await supabase.from("visitor_registrations").insert({
     visitor_user_id: userData.user.id,
@@ -429,7 +501,16 @@ export async function submitVisitorRegistration(
     accompanying_minors: input.accompanyingMinors,
     consent_accepted: input.consentAccepted,
     ocr_reviewed: true,
-    face_verification_status: FACE_VERIFICATION_READY_FOR_GUARD_REVIEW,
+    // 'Matched' only on a confident Rekognition match between this selfie and
+    // the face on the ID photo. Every other outcome leaves the guard to decide
+    // from the two photos on the Pending card.
+    face_verification_status: idFaceMatch.matched
+      ? FACE_VERIFICATION_MATCHED
+      : FACE_VERIFICATION_READY_FOR_GUARD_REVIEW,
+    // Kept whether or not it cleared the threshold — a 'Low match — 62%' is
+    // more useful to a guard than a bare "not verified", and null genuinely
+    // means no comparison produced a score.
+    id_face_match_score: idFaceMatch.score,
     face_image_path: input.faceImagePath,
     registration_status: "Pending",
     qr_status: "Inactive",

@@ -70,16 +70,17 @@ function VisitConsentPageInner() {
           </p>
         </div>
 
-        {/* NEU-Pass does not take custody of a visitor's ID — facial
-            verification at checkout is what confirms the person leaving is the
-            person who entered. Said plainly here because the previous manual
-            logbook process at the gate did require leaving an ID behind, so
-            visitors arrive expecting to. */}
+        {/* NEU-Pass does not take custody of a visitor's ID — the photo of it
+            is what the visitor's selfie is matched against at registration.
+            Said plainly here because the previous manual logbook process at the
+            gate did require leaving an ID behind, so visitors arrive expecting
+            to. */}
         <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-4">
           <p className="text-sm font-semibold text-emerald-300">Keep your ID with you</p>
           <p className="mt-1 text-sm leading-relaxed text-gray-400">
-            You do not need to leave your ID with the guard. You only photograph it here so we can
-            read your details — your identity is verified by facial verification instead.
+            You do not need to leave your ID with the guard. You photograph it here so we can read
+            your details and match them to your photo — your identity is verified when you
+            register, not when you leave.
           </p>
         </div>
 
