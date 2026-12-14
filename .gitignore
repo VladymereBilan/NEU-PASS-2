@@ -14,6 +14,11 @@ node_modules/
 dist/
 build/
 web-build/
+# Next.js build output. admin-web/.next/ was tracked for most of this project's
+# history by mistake, which made every local `npm run build`/`dev` show up as
+# dozens of modified files in `git status`. Untracked with
+# `git rm -r --cached admin-web/.next` — the local folder is left in place.
+.next/
 
 # Environment files
 .env
