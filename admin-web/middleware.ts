@@ -8,8 +8,10 @@ import {
 } from "@/lib/ipAllowlist";
 
 // Header the block page reads to show the viewer which IP was seen, so NEU IT
-// can be told the exact address to allowlist. Always overwritten here, so a
-// client-supplied value of the same name can never reach the page.
+// can be told the exact address to allowlist. Overwritten on every path —
+// allowed and blocked alike — so a client-supplied value of the same name can
+// never reach the page. /access-restricted is always publicly reachable, so
+// without this a direct request could forge the IP the page displays.
 const CLIENT_IP_HEADER = "x-neu-pass-client-ip";
 
 // Parsed once per isolate rather than per request — the env vars can't change
@@ -21,6 +23,15 @@ export async function middleware(request: NextRequest) {
   // Network check first: it needs no I/O, and a request that isn't allowed in
   // shouldn't have a Supabase session refreshed for it.
   const clientIp = getClientIp(request.headers);
+
+  // Rebuilt per use rather than snapshotted once: the Supabase block below
+  // writes refreshed auth cookies onto `request`, and those live in the same
+  // header bag, so a stale copy would drop them.
+  const sanitizedHeaders = () => {
+    const headers = new Headers(request.headers);
+    headers.set(CLIENT_IP_HEADER, clientIp ?? "");
+    return headers;
+  };
   const access = evaluateRequestAccess({
     pathname: request.nextUrl.pathname,
     clientIp,
@@ -32,19 +43,16 @@ export async function middleware(request: NextRequest) {
     // Rewrite rather than redirect so the address bar keeps the URL the user
     // actually asked for, and the 403 is honest about what happened. A rewrite
     // does not re-enter middleware, so this cannot loop.
-    const headers = new Headers(request.headers);
-    headers.set(CLIENT_IP_HEADER, clientIp ?? "");
-
     return NextResponse.rewrite(new URL("/access-restricted", request.url), {
       status: 403,
-      request: { headers }
+      request: { headers: sanitizedHeaders() }
     });
   }
 
   // Refreshes the Supabase auth session cookie so Server Components always see
   // an up-to-date session (a Server Component alone can't write cookies, so
   // without this the session would silently expire).
-  let response = NextResponse.next({ request });
+  let response = NextResponse.next({ request: { headers: sanitizedHeaders() } });
 
   const supabase = createServerClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -56,7 +64,7 @@ export async function middleware(request: NextRequest) {
         },
         setAll(cookiesToSet) {
           cookiesToSet.forEach(({ name, value }) => request.cookies.set(name, value));
-          response = NextResponse.next({ request });
+          response = NextResponse.next({ request: { headers: sanitizedHeaders() } });
           cookiesToSet.forEach(({ name, value, options }) =>
             response.cookies.set(name, value, options)
           );
