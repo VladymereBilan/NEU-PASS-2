@@ -46,6 +46,38 @@ or CDN, this assumption must be re-checked before the allowlist means
 anything** — a proxy that appends would let a caller spoof their own IP by
 sending the header themselves.
 
+#### Verified against the live deployment — 16 December 2026
+
+Spoofing was tested directly against `neu-pass.com/login` with
+`IP_ALLOWLIST_SCOPE=admin` and `ALLOWED_IP_RANGES=203.0.113.0/24` active in
+Production. **Every variant was refused with HTTP 403:**
+
+| Request | Result |
+| --- | --- |
+| No headers (baseline) | 403 |
+| `X-Forwarded-For: 203.0.113.5` | 403 |
+| `X-Real-IP: 203.0.113.5` | 403 |
+| Both together | 403 |
+| Lowercase header names | 403 |
+| `X-Forwarded-For: 203.0.113.5, 198.51.100.1` (forged leftmost) | 403 |
+| `x-vercel-forwarded-for: 203.0.113.5` | 403 |
+| `x-neu-pass-client-ip: 203.0.113.5` | 403 |
+
+The status code alone only proves the request was refused, so the block page
+was also read back: it reported the **same real caller IP whether or not the
+spoofed headers were sent**. That is the actual finding — Vercel *overwrites*
+`x-forwarded-for` and `x-real-ip` with the true client address rather than
+appending to them, so a client-supplied value never reaches `getClientIp()`.
+
+Switching to `x-vercel-forwarded-for` was therefore considered and **not
+made**: it is the header the platform sets and cannot be forged, but on Vercel
+it is no more trustworthy in practice than what the code already reads, and
+Next 15 removed `NextRequest.ip` (the other common route), which would mean
+adding `@vercel/functions` as a dependency for no gain in this deployment.
+**The caveat above still stands in full** — this result is a property of
+Vercel, not of the code, and must be re-tested if NEU PASS ever moves behind a
+different proxy.
+
 ---
 
 ## 3. Configuration

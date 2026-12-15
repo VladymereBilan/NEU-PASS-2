@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 NEU-Pass is a capstone project: a visitor management system for a university gate. It has two apps in this repo:
 
 - **Root app** (`app/`, `src/`) — Expo SDK 54 / React Native / Expo Router app used by **guards only**. Visitors used to register through this app too; that flow was removed (commit `42e55c5`) once the web replacement below shipped, per adviser direction that one-time visitors shouldn't need to install an app.
-- **`admin-web/`** — Next.js 14 (App Router) app serving two audiences: the admin dashboard (`(protected)/`, unchanged) and, as of the visitor-web migration, the public visitor-facing registration + status/pass flow at `/visit/*` (unauthenticated, reached via a static QR code posted at the gate).
+- **`admin-web/`** — Next.js 15 (App Router) app serving two audiences: the admin dashboard (`(protected)/`, unchanged) and, as of the visitor-web migration, the public visitor-facing registration + status/pass flow at `/visit/*` (unauthenticated, reached via a static QR code posted at the gate).
 
 Both apps share a single **Supabase** project (`https://bhqxgfjpqavbaeuwqxgw.supabase.co`) as their backend — Postgres tables + Row Level Security, Supabase Auth for all three account types (visitor, guard, admin), and Storage for ID/face photos. A visitor registering via the web `/visit` flow is immediately visible to a guard approving it and to admin-web's dashboard — there is no separate/local data store per app anymore. See "Shared Supabase backend" below for the schema/RLS/RPC shape.
 

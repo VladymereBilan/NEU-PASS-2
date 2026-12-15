@@ -136,6 +136,32 @@ The IP matching itself was verified with 52 assertions covering IPv4 and IPv6
 CIDR boundaries, IPv4-mapped IPv6 addresses, `/0` and `/32` edges, malformed
 input, each scope's path rules, and the fail-open/fail-closed branches.
 
+### Verified on the live site — 16 December 2026
+
+Header spoofing was tested end-to-end against `neu-pass.com/login` with the
+restriction actually enabled in Production (scope `admin`, ranges
+`203.0.113.0/24`). A baseline request with no special headers returned **403**,
+and so did every spoofing attempt: `X-Forwarded-For` and `X-Real-IP` set to
+`203.0.113.5` individually and together, lowercased, as a multi-hop list with
+the forged address leftmost, plus forged `x-vercel-forwarded-for` and
+`x-neu-pass-client-ip`. The block page reported the same real caller IP in
+every case, which shows Vercel overwrites those headers rather than appending —
+the spoofed value never reaches the matching logic. **No code change was
+needed.** Full table in `docs/INTRANET_SETUP.md` section 2.
+
+An earlier run of this same test was *inconclusive*, which is worth recording
+as a method note: the spoofed request came back 200, but so did the baseline,
+because the env vars were present without the scope being in effect. A
+spoofing test proves nothing unless the baseline is confirmed blocked first.
+
+One real defect was found and fixed while testing (commit `7875c72`):
+middleware set `x-neu-pass-client-ip` only on the blocked path, and
+`/access-restricted` is in `ALWAYS_PUBLIC_PREFIXES`, so a direct request
+carrying that header had it passed through and displayed by the page. It is now
+overwritten on allowed and blocked paths alike. Impact was cosmetic and
+self-inflicted — no data exposure, and the allowlist decision never read that
+header — but the code comment had claimed a guarantee the code did not make.
+
 ---
 
 ## Item 2 — ID surrender
